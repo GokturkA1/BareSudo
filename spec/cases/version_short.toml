@@ -1,0 +1,4 @@
+bin.name = "baresudo"
+args = ["-Ver"]
+status.code = 0
+fs.sandbox = true

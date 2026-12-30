@@ -1,0 +1,56 @@
+BareSudo 0.1.0
+Minimal elevated launcher with a clean environment by default.
+
+Format: baresudo [Options] [--] [Command...]
+
+Options:
+
+  --NoLogo, -NoL
+    Suppress banner message.
+
+  --Verbose, -V
+    Show detailed stage, token, environment, and working directory info.
+
+  --WorkDir=[Path], -WD=[Path]
+    Set working directory (preserves drive and UNC roots such as C:\).
+
+  --Admin, -A
+    Run as elevated Administrator (default).
+
+  --System, -S
+    Run as NT AUTHORITY\SYSTEM (lsass.exe, fallback winlogon.exe).
+
+  --TrustedInstaller, -TI
+    Run as NT SERVICE\TrustedInstaller.
+
+  --Service=[Name], -Svc=[Name]
+    Run using the access token of the specified Windows service.
+
+  --Pid=[PID]
+    Run using the access token of the specified process ID.
+
+  --Privileged, -P
+    Enable all privileges on the target token.
+
+  --InheritEnv, -IE
+    Inherit the caller's environment block instead of creating a clean one.
+
+  --Version, -Ver
+    Show version information.
+
+  /?, -H, --Help
+    Show this help message.
+
+Notes:
+
+  - Option names are case-insensitive; '-', '--', and '/' prefixes are accepted.
+  - Both '=' and ':' are accepted for option values.
+  - Use '--' to stop option parsing before a command whose arguments start with '-'.
+  - By default, BareSudo builds a fresh environment block for the target token
+    (no caller user variables leak). Use --InheritEnv to opt into inheritance.
+  - BareSudo runs "cmd.exe" if no command is specified.
+  - BareSudo propagates the child process exit code.
+
+Example:
+
+  > baresudo --NoLogo --TrustedInstaller --Privileged --WorkDir=C:\ whoami /groups

@@ -1,0 +1,53 @@
+{
+  "schema": "rust-anything/spec-approved@1",
+  "cases": {
+    "conflict_tokens": {
+      "hash": "2f20a63adb71040d747c7e7dee072c002dd02fba6cbcfe97be92e46c771eecd8",
+      "at": "2026-12-30T02:44:28Z"
+    },
+    "help": {
+      "hash": "4347d2f8892cac6f57e64d37605bd605b8f852607ee8a05b9865af1e23f2801c",
+      "at": "2026-12-30T02:44:28Z"
+    },
+    "help_nologo": {
+      "hash": "6c72cfa8b5ae8812bc6433cef97754f5f45a57ef1cc07491610e226de8a5e2dd",
+      "at": "2026-12-30T02:44:28Z"
+    },
+    "help_slash": {
+      "hash": "29382ed542adb35db5b810c852b25621516e5475650bb53aa633e897885781a0",
+      "at": "2026-12-30T02:44:28Z"
+    },
+    "invalid_pid": {
+      "hash": "63600f30f58c1d42e76c8eea35690bc08f78334ce71d2131fa3b69ac1141bc6c",
+      "at": "2026-12-30T02:44:28Z"
+    },
+    "missing_service_value": {
+      "hash": "a536df37ebb833a6c6ed516a3f10eb5e9906c3701e84b86a70ae25a0a637b58b",
+      "at": "2026-12-30T02:44:28Z"
+    },
+    "missing_workdir_value": {
+      "hash": "5dfd2db4cd0be8f6cc2c75fa47f8ef91c8d9d9e9829be760232e7a09840ba4c0",
+      "at": "2026-12-30T02:44:28Z"
+    },
+    "unknown_flag": {
+      "hash": "48296cda0f5a84a46115a60d0b5ae53cc7977609ac4c82fe28c2967647d478d8",
+      "at": "2026-12-30T02:44:28Z"
+    },
+    "unknown_flag_with_cmd": {
+      "hash": "72cb525d34b40ebe13febb0f5ae6ed829dee4d278cb81123ab472a3d48c59ff1",
+      "at": "2026-12-30T02:44:28Z"
+    },
+    "version": {
+      "hash": "449de772d66b2f762577f9481018ce72c588428fb132839c948b715f9d556e3a",
+      "at": "2026-12-30T02:44:28Z"
+    },
+    "version_short": {
+      "hash": "0d13fbc92f99cb485b68602dad265eed8b6a446c46b595ae952718ed93eab949",
+      "at": "2026-12-30T02:44:28Z"
+    },
+    "version_slash": {
+      "hash": "22d329fb14e0fe533ac2259e62d01ecd7982791dc05110d66a0d7e84dc547976",
+      "at": "2026-12-30T02:44:28Z"
+    }
+  }
+}

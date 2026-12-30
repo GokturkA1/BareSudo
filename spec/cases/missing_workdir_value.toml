@@ -1,0 +1,4 @@
+bin.name = "baresudo"
+args = ["--NoLogo", "--WorkDir"]
+status.code = 2
+fs.sandbox = true
