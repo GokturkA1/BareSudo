@@ -1,5 +1,7 @@
 mod cli;
+mod env;
 mod exec;
+mod sandbox;
 mod token;
 mod win32;
 

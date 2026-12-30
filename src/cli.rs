@@ -3,7 +3,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const BANNER: &str = concat!(
     "BareSudo ",
     env!("CARGO_PKG_VERSION"),
-    "\nMinimal elevated launcher with a clean environment by default.\n\n"
+    "\nMinimal Windows launcher with a clean environment, integrity control, and sandboxing.\n\n"
 );
 
 pub const HELP_TEXT: &str = "\
@@ -15,13 +15,16 @@ Options:
     Suppress banner message.
 
   --Verbose, -V
-    Show detailed stage, token, environment, and working directory info.
+    Show detailed stage, token, integrity, environment, and working directory info.
 
   --WorkDir=[Path], -WD=[Path]
     Set working directory (preserves drive and UNC roots such as C:\\).
 
   --Admin, -A
-    Run as elevated Administrator (default).
+    Run as elevated Administrator (default when no downgrade flag is given).
+
+  --Current, -C
+    Use the caller's current token without triggering UAC elevation.
 
   --System, -S
     Run as NT AUTHORITY\\SYSTEM (lsass.exe, fallback winlogon.exe).
@@ -38,8 +41,29 @@ Options:
   --Privileged, -P
     Enable all privileges on the target token.
 
+  --Restricted, -R
+    Strip privileges with CreateRestrictedToken (DISABLE_MAX_PRIVILEGE).
+
+  --Integrity=[Level], -IL=[Level]
+    Set token integrity level (Untrusted, Low, Medium, MediumPlus, High, System).
+
+  --Profile=[Path], -Prof=[Path]
+    Redirect USERPROFILE, APPDATA, LOCALAPPDATA, TEMP, TMP, HOMEDRIVE, and HOMEPATH
+    to the given directory (creates AppData\\Local\\Temp and AppData\\Roaming).
+
+  --Sandbox=[Path]
+    Shorthand for a TinyBox-style sandbox: --Current --Restricted --Integrity=Low
+    --Profile=[Path] --KillOnClose, sets __COMPAT_LAYER=RunAsInvoker, and applies
+    a Low mandatory label (NO_WRITE_UP) to [Path].
+
+  --Env=[KEY=VALUE], -E=[KEY=VALUE]
+    Override an environment variable (repeatable; empty value removes KEY).
+
   --InheritEnv, -IE
     Inherit the caller's environment block instead of creating a clean one.
+
+  --KillOnClose, -K
+    Attach child to a kill-on-close Job Object so descendants exit with BareSudo.
 
   --Version, -Ver
     Show version information.
@@ -54,16 +78,21 @@ Notes:
   - Use '--' to stop option parsing before a command whose arguments start with '-'.
   - By default, BareSudo builds a fresh environment block for the target token
     (no caller user variables leak). Use --InheritEnv to opt into inheritance.
+  - --Current, --Restricted, --Integrity=Low|Medium|Untrusted, and --Sandbox run
+    without UAC when no elevated token option is explicitly requested.
   - BareSudo runs \"cmd.exe\" if no command is specified.
-  - BareSudo propagates the child process exit code.
+  - BareSudo propagates the full 32-bit child process exit code.
 
-Example:
+Examples:
 
-  > baresudo --NoLogo --TrustedInstaller --Privileged --WorkDir=C:\\ whoami /groups";
+  > baresudo --NoLogo --TrustedInstaller --Privileged --WorkDir=C:\\ -- whoami /groups
+  > baresudo --NoLogo --Sandbox=.\\box --KillOnClose -- cmd.exe
+  > baresudo --NoLogo --Current --Integrity=Low --Restricted -- whoami /all";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenSource {
     Admin,
+    Current,
     System,
     TrustedInstaller,
     Service(String),
@@ -74,10 +103,57 @@ impl TokenSource {
     pub fn label(&self) -> String {
         match self {
             Self::Admin => "Admin".to_string(),
+            Self::Current => "Current".to_string(),
             Self::System => "SYSTEM".to_string(),
             Self::TrustedInstaller => "TrustedInstaller".to_string(),
             Self::Service(name) => format!("Service({name})"),
             Self::Pid(pid) => format!("PID({pid})"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntegrityLevel {
+    Untrusted,
+    Low,
+    Medium,
+    MediumPlus,
+    High,
+    System,
+}
+
+impl IntegrityLevel {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.to_ascii_lowercase().as_str() {
+            "untrusted" => Some(Self::Untrusted),
+            "low" => Some(Self::Low),
+            "medium" | "med" => Some(Self::Medium),
+            "mediumplus" | "medplus" => Some(Self::MediumPlus),
+            "high" => Some(Self::High),
+            "system" | "sys" => Some(Self::System),
+            _ => None,
+        }
+    }
+
+    pub fn rid(self) -> u32 {
+        match self {
+            Self::Untrusted => 0x0000,
+            Self::Low => 0x1000,
+            Self::Medium => 0x2000,
+            Self::MediumPlus => 0x2100,
+            Self::High => 0x3000,
+            Self::System => 0x4000,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Untrusted => "Untrusted",
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::MediumPlus => "MediumPlus",
+            Self::High => "High",
+            Self::System => "System",
         }
     }
 }
@@ -89,9 +165,32 @@ pub struct RunOptions {
     pub work_dir: Option<String>,
     pub token_source: TokenSource,
     pub privileged: bool,
+    pub restricted: bool,
+    pub integrity: Option<IntegrityLevel>,
+    pub profile: Option<String>,
+    pub sandbox: Option<String>,
+    pub env_overrides: Vec<(String, String)>,
     pub inherit_env: bool,
+    pub kill_on_close: bool,
     pub attach_parent: bool,
     pub command: String,
+}
+
+impl RunOptions {
+    /// Returns true if the requested configuration requires UAC elevation when
+    /// invoked from a non-elevated process.
+    pub fn needs_elevation(&self) -> bool {
+        if self.privileged {
+            return true;
+        }
+        if matches!(
+            self.integrity,
+            Some(IntegrityLevel::High | IntegrityLevel::System)
+        ) {
+            return true;
+        }
+        !matches!(self.token_source, TokenSource::Current)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -232,7 +331,13 @@ pub fn parse_command_line(cmdline: &str) -> Result<CliAction, CliError> {
             work_dir: None,
             token_source: TokenSource::Admin,
             privileged: false,
+            restricted: false,
+            integrity: None,
+            profile: None,
+            sandbox: None,
+            env_overrides: Vec::new(),
             inherit_env: false,
+            kill_on_close: false,
             attach_parent: false,
             command: "cmd.exe".to_string(),
         }));
@@ -244,7 +349,13 @@ pub fn parse_command_line(cmdline: &str) -> Result<CliAction, CliError> {
     let mut work_dir: Option<String> = None;
     let mut token_source: Option<TokenSource> = None;
     let mut privileged = false;
+    let mut restricted = false;
+    let mut integrity: Option<IntegrityLevel> = None;
+    let mut profile: Option<String> = None;
+    let mut sandbox: Option<String> = None;
+    let mut env_overrides: Vec<(String, String)> = Vec::new();
     let mut inherit_env = false;
+    let mut kill_on_close = false;
     let mut attach_parent = false;
     let mut show_help = false;
     let mut show_version = false;
@@ -277,7 +388,9 @@ pub fn parse_command_line(cmdline: &str) -> Result<CliAction, CliError> {
             "nologo" | "nol" => no_logo = true,
             "verbose" | "v" => verbose = true,
             "privileged" | "p" => privileged = true,
+            "restricted" | "r" => restricted = true,
             "inheritenv" | "ie" => inherit_env = true,
+            "killonclose" | "k" => kill_on_close = true,
             "__attachparent" => attach_parent = true,
             "help" | "h" | "?" => show_help = true,
             "version" | "ver" => show_version = true,
@@ -289,8 +402,58 @@ pub fn parse_command_line(cmdline: &str) -> Result<CliAction, CliError> {
                 };
                 work_dir = Some(normalize_workdir(val));
             }
+            "profile" | "prof" => {
+                let Some(val) = value.filter(|v| !v.is_empty()) else {
+                    return Err(CliError::usage(format!(
+                        "Option {raw_flag} requires a non-empty value."
+                    )));
+                };
+                profile = Some(normalize_workdir(val));
+            }
+            "sandbox" => {
+                let Some(val) = value.filter(|v| !v.is_empty()) else {
+                    return Err(CliError::usage(format!(
+                        "Option {raw_flag} requires a non-empty value."
+                    )));
+                };
+                sandbox = Some(normalize_workdir(val));
+            }
+            "integrity" | "il" => {
+                let Some(val) = value.filter(|v| !v.is_empty()) else {
+                    return Err(CliError::usage(format!(
+                        "Option {raw_flag} requires a level (Untrusted, Low, Medium, MediumPlus, High, System)."
+                    )));
+                };
+                let parsed = IntegrityLevel::parse(val).ok_or_else(|| {
+                    CliError::usage(format!(
+                        "Invalid integrity level '{val}'. Expected one of: Untrusted, Low, Medium, MediumPlus, High, System."
+                    ))
+                })?;
+                integrity = Some(parsed);
+            }
+            "env" | "e" => {
+                let Some(val) = value.filter(|v| !v.is_empty()) else {
+                    return Err(CliError::usage(format!(
+                        "Option {raw_flag} requires KEY=VALUE."
+                    )));
+                };
+                let Some((k, v)) = val.split_once('=') else {
+                    return Err(CliError::usage(format!(
+                        "Option {raw_flag} requires KEY=VALUE."
+                    )));
+                };
+                if !crate::env::is_valid_var_name(k) {
+                    return Err(CliError::usage(format!(
+                        "Invalid environment variable name '{k}'."
+                    )));
+                }
+                env_overrides.push((k.to_string(), v.to_string()));
+            }
             "admin" | "administrator" | "a" => {
                 set_token_source(&mut token_source, TokenSource::Admin)?;
+            }
+            "current" | "c" => {
+                set_token_source(&mut token_source, TokenSource::Current)?;
             }
             "system" | "s" => {
                 set_token_source(&mut token_source, TokenSource::System)?;
@@ -332,6 +495,41 @@ pub fn parse_command_line(cmdline: &str) -> Result<CliAction, CliError> {
         return Ok(CliAction::Help { no_logo });
     }
 
+    if privileged && (restricted || sandbox.is_some()) {
+        return Err(CliError::usage(
+            "Options --Privileged and --Restricted/--Sandbox cannot be used together.".to_string(),
+        ));
+    }
+
+    // Apply sandbox shorthand defaults without clobbering explicit user choices.
+    if sandbox.is_some() {
+        restricted = true;
+        kill_on_close = true;
+        if integrity.is_none() {
+            integrity = Some(IntegrityLevel::Low);
+        }
+    }
+
+    let resolved_token = match token_source {
+        Some(ts) => ts,
+        None if !privileged
+            && (restricted
+                || sandbox.is_some()
+                || matches!(
+                    integrity,
+                    Some(
+                        IntegrityLevel::Untrusted
+                            | IntegrityLevel::Low
+                            | IntegrityLevel::Medium
+                            | IntegrityLevel::MediumPlus
+                    )
+                )) =>
+        {
+            TokenSource::Current
+        }
+        None => TokenSource::Admin,
+    };
+
     let command = if command_tail.is_empty() {
         "cmd.exe".to_string()
     } else {
@@ -342,9 +540,15 @@ pub fn parse_command_line(cmdline: &str) -> Result<CliAction, CliError> {
         no_logo,
         verbose,
         work_dir,
-        token_source: token_source.unwrap_or(TokenSource::Admin),
+        token_source: resolved_token,
         privileged,
+        restricted,
+        integrity,
+        profile,
+        sandbox,
+        env_overrides,
         inherit_env,
+        kill_on_close,
         attach_parent,
         command,
     }))
@@ -353,7 +557,7 @@ pub fn parse_command_line(cmdline: &str) -> Result<CliAction, CliError> {
 fn set_token_source(slot: &mut Option<TokenSource>, next: TokenSource) -> Result<(), CliError> {
     if slot.is_some() {
         return Err(CliError::usage(
-            "Only one token source may be specified (--Admin, --System, --TrustedInstaller, --Service, or --Pid)."
+            "Only one token source may be specified (--Admin, --Current, --System, --TrustedInstaller, --Service, or --Pid)."
                 .to_string(),
         ));
     }
@@ -370,7 +574,6 @@ pub fn normalize_workdir(raw: &str) -> String {
     }
 
     let bytes = raw.as_bytes();
-    // Drive root like `C:\` or `C:\\\`
     if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         let trimmed = raw.trim_end_matches('\\');
         if trimmed.len() == 2 {
@@ -379,7 +582,6 @@ pub fn normalize_workdir(raw: &str) -> String {
         return trimmed.to_string();
     }
 
-    // UNC path like `\\server\share` or `\\server\share\`
     if let Some(after_prefix) = raw.strip_prefix("\\\\") {
         let trimmed = after_prefix.trim_end_matches('\\');
         let parts: Vec<&str> = trimmed.split('\\').filter(|p| !p.is_empty()).collect();
@@ -444,6 +646,7 @@ pub fn build_stage1_args(opts: &RunOptions, work_dir: &str) -> String {
     }
     match &opts.token_source {
         TokenSource::Admin => parts.push("--Admin".to_string()),
+        TokenSource::Current => parts.push("--Current".to_string()),
         TokenSource::System => parts.push("--System".to_string()),
         TokenSource::TrustedInstaller => parts.push("--TrustedInstaller".to_string()),
         TokenSource::Service(name) => {
@@ -454,8 +657,27 @@ pub fn build_stage1_args(opts: &RunOptions, work_dir: &str) -> String {
     if opts.privileged {
         parts.push("--Privileged".to_string());
     }
+    if opts.restricted {
+        parts.push("--Restricted".to_string());
+    }
+    if let Some(il) = opts.integrity {
+        parts.push(format!("--Integrity={}", il.as_str()));
+    }
+    if let Some(prof) = &opts.profile {
+        parts.push(format!("--Profile={}", quote_windows_arg(prof)));
+    }
+    if let Some(sb) = &opts.sandbox {
+        parts.push(format!("--Sandbox={}", quote_windows_arg(sb)));
+    }
+    for (k, v) in &opts.env_overrides {
+        let pair = format!("{k}={v}");
+        parts.push(format!("--Env={}", quote_windows_arg(&pair)));
+    }
     if opts.inherit_env {
         parts.push("--InheritEnv".to_string());
+    }
+    if opts.kill_on_close {
+        parts.push("--KillOnClose".to_string());
     }
     parts.push("--".to_string());
     parts.push(opts.command.clone());
@@ -465,6 +687,25 @@ pub fn build_stage1_args(opts: &RunOptions, work_dir: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn default_opts() -> RunOptions {
+        RunOptions {
+            no_logo: false,
+            verbose: false,
+            work_dir: None,
+            token_source: TokenSource::Admin,
+            privileged: false,
+            restricted: false,
+            integrity: None,
+            profile: None,
+            sandbox: None,
+            env_overrides: Vec::new(),
+            inherit_env: false,
+            kill_on_close: false,
+            attach_parent: false,
+            command: "cmd.exe".to_string(),
+        }
+    }
 
     #[test]
     fn preserves_drive_and_unc_roots() {
@@ -482,14 +723,23 @@ mod tests {
     }
 
     #[test]
-    fn stage1_roundtrips_root_workdir_and_command() {
+    fn stage1_roundtrips_root_workdir_and_v02_flags() {
         let opts = RunOptions {
             no_logo: true,
             verbose: true,
             work_dir: Some(r"C:\".to_string()),
             token_source: TokenSource::TrustedInstaller,
-            privileged: true,
+            privileged: false,
+            restricted: true,
+            integrity: Some(IntegrityLevel::Medium),
+            profile: Some(r"D:\Box".to_string()),
+            sandbox: None,
+            env_overrides: vec![
+                ("FOO".to_string(), "bar baz".to_string()),
+                ("DROP".to_string(), String::new()),
+            ],
             inherit_env: false,
+            kill_on_close: true,
             attach_parent: true,
             command: r#"cmd.exe /c "echo hello & ver""#.to_string(),
         };
@@ -505,14 +755,11 @@ mod tests {
         assert_eq!(
             parsed,
             CliAction::Run(RunOptions {
-                no_logo: false,
-                verbose: false,
                 work_dir: Some(r"C:\Windows".to_string()),
                 token_source: TokenSource::TrustedInstaller,
                 privileged: true,
-                inherit_env: false,
-                attach_parent: false,
                 command: "whoami /all".to_string(),
+                ..default_opts()
             })
         );
     }
@@ -525,13 +772,8 @@ mod tests {
             parsed,
             CliAction::Run(RunOptions {
                 no_logo: true,
-                verbose: false,
-                work_dir: None,
-                token_source: TokenSource::Admin,
-                privileged: false,
-                inherit_env: false,
-                attach_parent: false,
                 command: "--NotAFlag /something".to_string(),
+                ..default_opts()
             })
         );
     }
@@ -540,7 +782,12 @@ mod tests {
     fn rejects_invalid_and_conflicting_flags() {
         assert!(parse_command_line("baresudo.exe --Bogus cmd.exe").is_err());
         assert!(parse_command_line("baresudo.exe --System --TrustedInstaller").is_err());
-        assert!(parse_command_line("baresudo.exe --Admin --System").is_err());
+        assert!(parse_command_line("baresudo.exe --Admin --Current").is_err());
+        assert!(parse_command_line("baresudo.exe --Privileged --Restricted").is_err());
+        assert!(parse_command_line("baresudo.exe --Privileged --Sandbox=C:\\box").is_err());
+        assert!(parse_command_line("baresudo.exe --Integrity=Bogus").is_err());
+        assert!(parse_command_line("baresudo.exe --Env=NO_EQUALS").is_err());
+        assert!(parse_command_line("baresudo.exe --Env==bad").is_err());
         assert!(parse_command_line("baresudo.exe --Pid=0").is_err());
         assert!(parse_command_line("baresudo.exe --Pid=abc").is_err());
         assert!(parse_command_line("baresudo.exe --Service:").is_err());
@@ -554,13 +801,8 @@ mod tests {
             parsed,
             CliAction::Run(RunOptions {
                 no_logo: true,
-                verbose: false,
-                work_dir: None,
                 token_source: TokenSource::System,
-                privileged: false,
-                inherit_env: false,
-                attach_parent: false,
-                command: "cmd.exe".to_string(),
+                ..default_opts()
             })
         );
     }
@@ -573,14 +815,34 @@ mod tests {
             parsed,
             CliAction::Run(RunOptions {
                 no_logo: true,
-                verbose: false,
-                work_dir: None,
                 token_source: TokenSource::Service("My Svc".to_string()),
-                privileged: false,
-                inherit_env: false,
-                attach_parent: false,
                 command: "whoami".to_string(),
+                ..default_opts()
             })
         );
+    }
+
+    #[test]
+    fn sandbox_defaults_to_current_low_restricted_no_uac() {
+        let parsed = parse_command_line(r#"baresudo.exe --NoLogo --Sandbox=C:\Temp\box cmd.exe"#)
+            .expect("should parse");
+        let CliAction::Run(opts) = parsed else {
+            panic!("expected Run");
+        };
+        assert_eq!(opts.token_source, TokenSource::Current);
+        assert!(opts.restricted);
+        assert!(opts.kill_on_close);
+        assert_eq!(opts.integrity, Some(IntegrityLevel::Low));
+        assert!(!opts.needs_elevation());
+    }
+
+    #[test]
+    fn high_integrity_requires_elevation() {
+        let parsed = parse_command_line("baresudo.exe --Current --Integrity=High whoami")
+            .expect("should parse");
+        let CliAction::Run(opts) = parsed else {
+            panic!("expected Run");
+        };
+        assert!(opts.needs_elevation());
     }
 }

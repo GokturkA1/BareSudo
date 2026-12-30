@@ -1,8 +1,8 @@
 # BareSudo
 
-A minimal elevated Windows launcher written in Rust — a fork and complete Rust rewrite of [MinSudo](https://github.com/M2Team/NanaRun) with a **bare (non-inherited) environment block by default** and extensible token sources.
+A minimal Windows launcher written in Rust — a fork and complete Rust rewrite of [MinSudo](https://github.com/M2Team/NanaRun) with **TinyBox-inspired sandboxing** (from the same `M2Team/NanaRun` repository), a **bare (non-inherited) environment block by default**, extensible token sources, and integrity control.
 
-Like `MinSudo`, `BareSudo` lets you run elevated console apps inline inside a non-elevated console/Windows Terminal tab using standard UAC elevation (`ShellExecuteExW("runas")`) — with no credential cache, no custom Windows service, and no RPC/IPC daemon.
+`BareSudo` lets you run elevated console apps (`Admin`, `SYSTEM`, `TrustedInstaller`, service/PID tokens) inline inside a non-elevated console/Windows Terminal tab using standard UAC elevation (`ShellExecuteExW("runas")`) — or drop privileges into a **Low Integrity** restricted sandbox **without UAC** — with no credential cache, no custom Windows service, and no RPC/IPC daemon.
 
 ## System Requirements
 
@@ -22,18 +22,21 @@ Each GitHub Release provides both **portable `.zip` archives** and **Inno Setup 
   - `i686` (x86 ABI): `C:\Program Files (x86)\BareSudo`
 - **System `PATH`:** Optional checkbox (enabled by default) that adds the install directory to the Machine `PATH` (`REG_EXPAND_SZ` preserved) and removes it cleanly on uninstall.
 
-## What's New & Fixed vs. MinSudo
+## Comparison: `MinSudo` vs. `TinyBox` vs. `BareSudo`
 
-| Feature / Behavior | `MinSudo` (`NanaRun`) | `BareSudo` |
-|---|---|---|
-| Implementation | C++ (`Mile.Helpers`) | Rust (`windows-sys`, ~168 KB release) |
-| Default environment | Inherits caller (`CurrentToken, TRUE`) — leaks `USERPROFILE` & user vars | **Clean/bare** (`TargetToken, FALSE`) — e.g. `systemprofile` for `SYSTEM`/`TrustedInstaller` |
-| Inherit caller env | Always on | Opt-in via `--InheritEnv` / `-IE` |
-| Root `WorkDir` (`C:\`) | Strips trailing `\` unconditionally (`C:\` → `C:`) | Preserves drive (`C:\`) & UNC (`\\server\share\`) roots |
-| Console attachment | Unconditional `FreeConsole()` + unchecked `AttachConsole()` | Uses `--__AttachParent` + `FreeConsole()`/`AttachConsole()` + `CONIN$`/`CONOUT$` rebind for Stage 0 → 1; preserves pipes on direct Stage 1 |
-| Exit code propagation | Always returns `0` | Propagates child exit code (`2` on CLI error, `1` on runtime error) |
-| Token sources | Admin, `SYSTEM`, `TrustedInstaller` | Admin, `SYSTEM`, `TrustedInstaller`, **`--Service=[Name]`**, **`--Pid=[PID]`** |
-| Option validation | Silently ignores unknown flags when combined with other args/command | Rejects unknown flags and conflicting token sources; supports `--` terminator |
+| Feature / Behavior | `MinSudo` (`NanaRun`) | `TinyBox` (`NanaRun`) | `BareSudo` |
+|---|---|---|---|
+| Implementation | C++ (`Mile.Helpers`) | C++ (`Mile.Helpers`) | Rust (`windows-sys`) |
+| Default environment | Inherits caller (`CurrentToken, TRUE`) — leaks `USERPROFILE` & user vars | Clean (`Token, FALSE`) + profile override | **Clean/bare** (`TargetToken, FALSE`); opt-in `--InheritEnv` / `-IE` |
+| Env var overrides | — | Hardcoded profile paths + `RunAsInvoker` | **`--Env=KEY=VAL`** (repeatable, empty removes key) + **`--Profile=[Path]`** |
+| Token sources | Admin, `SYSTEM`, `TrustedInstaller` | Current token only | Admin, **`Current`**, `SYSTEM`, `TrustedInstaller`, **`--Service=[Name]`**, **`--Pid=[PID]`** |
+| Privilege / integrity downgrade | — | `DISABLE_MAX_PRIVILEGE` + `Low` + folder `Low` SACL | **`--Restricted`**, **`--Integrity=[Level]`**, **`--Sandbox=[Path]`** (refuses drive/system roots) |
+| Custom command in sandbox | — | `cmd.exe` only (`Startup.cmd`) | Any command (defaults to `cmd.exe`) |
+| Kill-on-close Job Object | — | Always on (`PROC_THREAD_ATTRIBUTE_JOB_LIST`) | Opt-in **`--KillOnClose`** (`-K`), enabled by `--Sandbox` |
+| Root `WorkDir` (`C:\`) | Strips trailing `\` (`C:\` → `C:`) | Strips trailing `\` | Preserves drive (`C:\`) & UNC (`\\server\share\`) roots |
+| Console attachment | Unconditional `FreeConsole()` | Runs directly (no elevation) | `--__AttachParent` + `CONIN$`/`CONOUT$` rebind for Stage 0 → 1; preserves pipes on direct Stage 1 |
+| Exit code propagation | Always returns `0` | Propagates exit code | Propagates **full 32-bit** child exit code (e.g. `0xC0000142`), `2` on CLI error, `1` on runtime error |
+| Option validation | Silently ignores unknown flags with other args | Single positional `[ProfileRoot]` | Rejects unknown/conflicting flags; supports `--` terminator |
 
 ## Usage
 
@@ -46,13 +49,16 @@ Options:
     Suppress banner message.
 
   --Verbose, -V
-    Show detailed stage, token, environment, and working directory info.
+    Show detailed stage, token, integrity, environment, and working directory info.
 
   --WorkDir=[Path], -WD=[Path]
     Set working directory (preserves drive and UNC roots such as C:\).
 
   --Admin, -A
-    Run as elevated Administrator (default).
+    Run as elevated Administrator (default when no downgrade flag is given).
+
+  --Current, -C
+    Use the caller's current token without triggering UAC elevation.
 
   --System, -S
     Run as NT AUTHORITY\SYSTEM (lsass.exe, fallback winlogon.exe).
@@ -69,8 +75,29 @@ Options:
   --Privileged, -P
     Enable all privileges on the target token.
 
+  --Restricted, -R
+    Strip privileges with CreateRestrictedToken (DISABLE_MAX_PRIVILEGE).
+
+  --Integrity=[Level], -IL=[Level]
+    Set token integrity level (Untrusted, Low, Medium, MediumPlus, High, System).
+
+  --Profile=[Path], -Prof=[Path]
+    Redirect USERPROFILE, APPDATA, LOCALAPPDATA, TEMP, TMP, HOMEDRIVE, and HOMEPATH
+    to the given directory (creates AppData\Local\Temp and AppData\Roaming).
+
+  --Sandbox=[Path]
+    Shorthand for a TinyBox-style sandbox: --Current --Restricted --Integrity=Low
+    --Profile=[Path] --KillOnClose, sets __COMPAT_LAYER=RunAsInvoker, and applies
+    a Low mandatory label (NO_WRITE_UP) to [Path].
+
+  --Env=[KEY=VALUE], -E=[KEY=VALUE]
+    Override an environment variable (repeatable; empty value removes KEY).
+
   --InheritEnv, -IE
     Inherit the caller's environment block instead of creating a clean one.
+
+  --KillOnClose, -K
+    Attach child to a kill-on-close Job Object so descendants exit with BareSudo.
 
   --Version, -Ver
     Show version information.
@@ -85,8 +112,10 @@ Notes:
   - Use '--' to stop option parsing before a command whose arguments start with '-'.
   - By default, BareSudo builds a fresh environment block for the target token
     (no caller user variables leak). Use --InheritEnv to opt into inheritance.
+  - --Current, --Restricted, --Integrity=Low|Medium|Untrusted, and --Sandbox run
+    without UAC when no elevated token option is explicitly requested.
   - BareSudo runs "cmd.exe" if no command is specified.
-  - BareSudo propagates the child process exit code.
+  - BareSudo propagates the full 32-bit child process exit code.
 ```
 
 ## Examples
@@ -97,10 +126,22 @@ Run `whoami /groups` as `TrustedInstaller` with all privileges, clean environmen
 baresudo --NoLogo --TrustedInstaller --Privileged --WorkDir=C:\ -- whoami /groups
 ```
 
-Run a command as `SYSTEM` while opting into the caller's environment block:
+Run a TinyBox-style Low Integrity sandbox (no UAC needed, isolated profile, `NO_WRITE_UP` label, kill-on-close Job Object):
 
 ```powershell
-baresudo --NoLogo --System --InheritEnv -- cmd.exe /c set
+baresudo --NoLogo --Sandbox=.\box -- cmd.exe
+```
+
+Drop privileges without touching directory ACLs:
+
+```powershell
+baresudo --NoLogo --Current --Integrity=Low --Restricted -- whoami /all
+```
+
+Run with custom environment overrides (empty value removes the variable):
+
+```powershell
+baresudo --NoLogo --System --Env=FOO=bar --Env=TEMP= --KillOnClose -- cmd.exe /c set
 ```
 
 Run using another service's or process's access token:
@@ -126,6 +167,6 @@ cargo test
 
 ## Credits & License
 
-`BareSudo` is a fork and Rust rewrite of **MinSudo** from [M2Team/NanaRun](https://github.com/M2Team/NanaRun).
+`BareSudo` is a fork and Rust rewrite of **MinSudo** and incorporates sandboxing ideas from **TinyBox**, both from [M2Team/NanaRun](https://github.com/M2Team/NanaRun).
 
 Distributed under the [MIT License](LICENSE).

@@ -1,8 +1,8 @@
 [package]
 name = "baresudo"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
-description = "Minimal elevated Windows launcher written in Rust with a clean environment by default (fork/rewrite of MinSudo)"
+description = "Minimal Windows launcher written in Rust with clean env, multi-token elevation, integrity control, and sandboxed profiles (fork/rewrite of MinSudo/TinyBox)"
 license = "MIT"
 repository = "https://github.com/GokturkA1/BareSudo"
 
@@ -15,6 +15,7 @@ windows-sys = { version = "0.101.0", features = [
     "Win32_System_Console",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Environment",
+    "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",

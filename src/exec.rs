@@ -11,16 +11,24 @@ use windows_sys::Win32::System::Console::{
     STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetStdHandle,
 };
 use windows_sys::Win32::System::Environment::CreateEnvironmentBlock;
+use windows_sys::Win32::System::JobObjects::{
+    CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectExtendedLimitInformation, SetInformationJobObject,
+};
 use windows_sys::Win32::System::SystemServices::MAXIMUM_ALLOWED;
 use windows_sys::Win32::System::Threading::{
-    CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, GetExitCodeProcess, INFINITE,
-    PROCESS_INFORMATION, STARTUPINFOW, WaitForSingleObject,
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, DeleteProcThreadAttributeList,
+    EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
+    PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, STARTUPINFOEXW, STARTUPINFOW,
+    UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{
     SEE_MASK_NO_CONSOLE, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
 };
 
 use crate::cli::{RunOptions, build_stage1_args};
+use crate::env::EnvMap;
+use crate::sandbox::prepare_profile_dirs;
 use crate::token::{acquire_target_token, open_current_process_token};
 use crate::win32::{
     OwnedEnvBlock, OwnedHandle, get_current_dir_string, get_module_path,
@@ -78,9 +86,6 @@ fn rebind_console_std_handles() {
 
 fn ensure_console_attached(attach_parent: bool, verbose: bool) {
     if attach_parent {
-        // Stage 1 launched via Stage 0 `ShellExecuteExW("runas")`: detach any
-        // hidden/auto-allocated console and attach to Stage 0's console so output
-        // appears inline in the caller's terminal tab (matches MinSudo).
         // SAFETY: `FreeConsole` safely detaches this process from any console it holds.
         let _ = unsafe { FreeConsole() };
         // SAFETY: `AttachConsole` attaches to the parent process console if one exists.
@@ -96,8 +101,6 @@ fn ensure_console_attached(attach_parent: bool, verbose: bool) {
         return;
     }
 
-    // Direct Stage 1 invocation (already elevated): never call FreeConsole(),
-    // so redirected stdout/stderr pipes remain intact.
     // SAFETY: Console window/handle queries are always safe on Windows.
     let has_window = unsafe { !GetConsoleWindow().is_null() };
     if has_window {
@@ -124,8 +127,6 @@ fn ensure_console_attached(attach_parent: bool, verbose: bool) {
 }
 
 fn ignore_ctrl_c() {
-    // Ignore CTRL+C in the wrapper after creating the child process so the
-    // child receives CTRL+C normally without prematurely terminating BareSudo.
     // SAFETY: Passing `None` with `TRUE` sets the process-level ignore handler.
     unsafe {
         SetConsoleCtrlHandler(None, 1);
@@ -144,12 +145,12 @@ fn wait_and_exit_code(process: &OwnedHandle) -> Result<i32, String> {
     Ok(code as i32)
 }
 
-fn create_env_block(
+fn create_raw_env_block(
     target_token: &OwnedHandle,
     inherit_env: bool,
 ) -> Result<OwnedEnvBlock, String> {
     let mut raw_env: *mut c_void = ptr::null_mut();
-    let (token_for_env, inherit_flag) = if inherit_env {
+    if inherit_env {
         let current = open_current_process_token(MAXIMUM_ALLOWED)?;
         // SAFETY: Building an environment block inheriting the caller's environment.
         let ok = unsafe { CreateEnvironmentBlock(&mut raw_env, current.as_raw(), 1) };
@@ -158,12 +159,10 @@ fn create_env_block(
         }
         return OwnedEnvBlock::from_raw(raw_env)
             .ok_or_else(|| "CreateEnvironmentBlock returned null".to_string());
-    } else {
-        (target_token.as_raw(), 0)
-    };
+    }
 
     // SAFETY: Building a clean (bare) environment block for the target token only.
-    let ok = unsafe { CreateEnvironmentBlock(&mut raw_env, token_for_env, inherit_flag) };
+    let ok = unsafe { CreateEnvironmentBlock(&mut raw_env, target_token.as_raw(), 0) };
     if ok == 0 {
         return Err(last_error("CreateEnvironmentBlock(clean)"));
     }
@@ -171,8 +170,100 @@ fn create_env_block(
         .ok_or_else(|| "CreateEnvironmentBlock returned null".to_string())
 }
 
+fn create_kill_on_close_job() -> Result<OwnedHandle, String> {
+    // SAFETY: Creating an anonymous Job Object.
+    let raw = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+    let job = OwnedHandle::from_raw(raw).ok_or_else(|| last_error("CreateJobObjectW"))?;
+
+    // SAFETY: `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` is valid when zero-initialized.
+    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+
+    // SAFETY: `limits` matches `size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()`.
+    let ok = unsafe {
+        SetInformationJobObject(
+            job.as_raw(),
+            JobObjectExtendedLimitInformation,
+            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(last_error("SetInformationJobObject"));
+    }
+    Ok(job)
+}
+
+struct OwnedAttrList(Vec<u8>);
+
+impl OwnedAttrList {
+    fn with_job(job: HANDLE) -> Result<Self, String> {
+        let mut size = 0usize;
+        // SAFETY: First call queries required attribute list buffer size.
+        unsafe {
+            InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut size);
+        }
+        if size == 0 {
+            return Err(last_error("InitializeProcThreadAttributeList(size)"));
+        }
+        let mut buf = vec![0u8; size];
+        // SAFETY: `buf` holds at least `size` bytes.
+        let ok =
+            unsafe { InitializeProcThreadAttributeList(buf.as_mut_ptr().cast(), 1, 0, &mut size) };
+        if ok == 0 {
+            return Err(last_error("InitializeProcThreadAttributeList"));
+        }
+
+        let mut job_handle = job;
+        // SAFETY: `job_handle` is a valid Job Object handle stored in a pointer-sized slot.
+        let ok = unsafe {
+            UpdateProcThreadAttribute(
+                buf.as_mut_ptr().cast(),
+                0,
+                PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
+                (&mut job_handle as *mut HANDLE).cast(),
+                std::mem::size_of::<HANDLE>(),
+                ptr::null_mut(),
+                ptr::null(),
+            )
+        };
+        if ok == 0 {
+            // SAFETY: Clean up initialized attribute list on error.
+            unsafe {
+                DeleteProcThreadAttributeList(buf.as_mut_ptr().cast());
+            }
+            return Err(last_error("UpdateProcThreadAttribute(JOB_LIST)"));
+        }
+
+        Ok(Self(buf))
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut c_void {
+        self.0.as_mut_ptr().cast()
+    }
+}
+
+impl Drop for OwnedAttrList {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            // SAFETY: List was successfully initialized by `InitializeProcThreadAttributeList`.
+            unsafe {
+                DeleteProcThreadAttributeList(self.0.as_mut_ptr().cast());
+            }
+        }
+    }
+}
+
 fn run_stage1(opts: &RunOptions, work_dir: &str) -> Result<i32, String> {
     ensure_console_attached(opts.attach_parent, opts.verbose);
+
+    let profile_dir = if let Some(sb) = &opts.sandbox {
+        Some(prepare_profile_dirs(sb, true)?)
+    } else if let Some(prof) = &opts.profile {
+        Some(prepare_profile_dirs(prof, false)?)
+    } else {
+        None
+    };
 
     if opts.verbose {
         let env_mode = if opts.inherit_env {
@@ -180,15 +271,58 @@ fn run_stage1(opts: &RunOptions, work_dir: &str) -> Result<i32, String> {
         } else {
             "clean"
         };
-        eprintln!("[Info] Stage 1 (elevated)");
+        eprintln!("[Info] Stage 1 (direct/elevated)");
         eprintln!("[Info] Token: {}", opts.token_source.label());
+        if opts.restricted {
+            eprintln!("[Info] Restricted: true (DISABLE_MAX_PRIVILEGE)");
+        }
+        if let Some(il) = opts.integrity {
+            eprintln!("[Info] Integrity: {}", il.as_str());
+        }
+        if let Some(prof) = &profile_dir {
+            let label = if opts.sandbox.is_some() {
+                "sandbox (Low label)"
+            } else {
+                "profile"
+            };
+            eprintln!("[Info] Profile: {prof} ({label})");
+        }
+        if opts.kill_on_close {
+            eprintln!("[Info] Job: kill-on-close");
+        }
         eprintln!("[Info] Environment: {env_mode}");
         eprintln!("[Info] WorkDir: {work_dir}");
         eprintln!("[Info] Command: {}", opts.command);
     }
 
-    let acquired = acquire_target_token(&opts.token_source, opts.privileged)?;
-    let env_block = create_env_block(&acquired.handle, opts.inherit_env)?;
+    let acquired = acquire_target_token(
+        &opts.token_source,
+        opts.privileged,
+        opts.restricted,
+        opts.integrity,
+    )?;
+
+    let raw_env = create_raw_env_block(&acquired.handle, opts.inherit_env)?;
+    let custom_env_block =
+        if profile_dir.is_some() || opts.sandbox.is_some() || !opts.env_overrides.is_empty() {
+            // SAFETY: `raw_env` points to a valid double-NUL-terminated UTF-16 block.
+            let mut env_map = unsafe { EnvMap::from_utf16_block(raw_env.as_ptr().cast()) };
+            if let Some(prof) = &profile_dir {
+                env_map.apply_profile(prof);
+            }
+            if opts.sandbox.is_some() {
+                env_map.set("__COMPAT_LAYER", "RunAsInvoker");
+            }
+            env_map.apply_overrides(&opts.env_overrides);
+            Some(env_map.to_utf16_block())
+        } else {
+            None
+        };
+
+    let env_ptr: *const c_void = match &custom_env_block {
+        Some(buf) => buf.as_ptr().cast(),
+        None => raw_env.as_ptr(),
+    };
 
     let mut cmd_wide = to_wide_null(&opts.command);
     let cwd_wide = if work_dir.is_empty() {
@@ -197,30 +331,70 @@ fn run_stage1(opts: &RunOptions, work_dir: &str) -> Result<i32, String> {
         Some(to_wide_null(work_dir))
     };
 
-    // SAFETY: `STARTUPINFOW` is a plain Win32 C struct where zero-initialization is valid.
-    let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
-    startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    let mut creation_flags = CREATE_UNICODE_ENVIRONMENT;
+    // Keep job object alive until child exits.
+    let _job = if opts.kill_on_close {
+        Some(create_kill_on_close_job()?)
+    } else {
+        None
+    };
+
+    let mut attr_list = if let Some(job) = &_job {
+        creation_flags |= EXTENDED_STARTUPINFO_PRESENT;
+        Some(OwnedAttrList::with_job(job.as_raw())?)
+    } else {
+        None
+    };
+
     // SAFETY: `PROCESS_INFORMATION` is a plain Win32 C out-struct where zero-initialization is valid.
     let mut proc_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
 
-    // SAFETY: `cmd_wide` is mutable and NUL-terminated; `env_block` is a valid Unicode
-    // environment block; `acquired.handle` is a primary token (and SYSTEM impersonation
-    // remains active via `acquired` if needed for `SeAssignPrimaryTokenPrivilege`).
-    let ok = unsafe {
-        CreateProcessAsUserW(
-            acquired.handle.as_raw(),
-            ptr::null(),
-            cmd_wide.as_mut_ptr(),
-            ptr::null(),
-            ptr::null(),
-            1,
-            CREATE_UNICODE_ENVIRONMENT,
-            env_block.as_ptr(),
-            cwd_wide.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
-            &startup,
-            &mut proc_info,
-        )
+    let ok = if let Some(attrs) = &mut attr_list {
+        // SAFETY: `STARTUPINFOEXW` is valid when zero-initialized.
+        let mut startup_ex: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+        startup_ex.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+        startup_ex.lpAttributeList = attrs.as_mut_ptr();
+
+        // SAFETY: `cmd_wide` is mutable NUL-terminated; `env_ptr` is a valid Unicode env block;
+        // `acquired.handle` is a primary token; `startup_ex` holds a live attribute list.
+        unsafe {
+            CreateProcessAsUserW(
+                acquired.handle.as_raw(),
+                ptr::null(),
+                cmd_wide.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                1,
+                creation_flags,
+                env_ptr,
+                cwd_wide.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+                &startup_ex.StartupInfo,
+                &mut proc_info,
+            )
+        }
+    } else {
+        // SAFETY: `STARTUPINFOW` is a plain Win32 C struct where zero-initialization is valid.
+        let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
+        startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+
+        // SAFETY: Same contract as above without extended attribute list.
+        unsafe {
+            CreateProcessAsUserW(
+                acquired.handle.as_raw(),
+                ptr::null(),
+                cmd_wide.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                1,
+                creation_flags,
+                env_ptr,
+                cwd_wide.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+                &startup,
+                &mut proc_info,
+            )
+        }
     };
+
     if ok == 0 {
         return Err(last_error("CreateProcessAsUserW"));
     }
@@ -281,7 +455,7 @@ pub fn execute(opts: &RunOptions) -> Result<i32, String> {
         _ => get_current_dir_string(),
     };
 
-    if is_current_process_elevated()? {
+    if !opts.needs_elevation() || is_current_process_elevated()? {
         run_stage1(opts, &work_dir)
     } else {
         run_stage0(opts, &work_dir)
