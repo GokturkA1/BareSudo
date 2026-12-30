@@ -1,10 +1,10 @@
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-pub const BANNER: &str = "\
-BareSudo 0.1.0
-Minimal elevated launcher with a clean environment by default.
-
-";
+pub const BANNER: &str = concat!(
+    "BareSudo ",
+    env!("CARGO_PKG_VERSION"),
+    "\nMinimal elevated launcher with a clean environment by default.\n\n"
+);
 
 pub const HELP_TEXT: &str = "\
 Format: baresudo [Options] [--] [Command...]

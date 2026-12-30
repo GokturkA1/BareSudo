@@ -96,9 +96,92 @@ jobs:
           path: dist/baresudo-${{ matrix.target }}.zip
           if-no-files-found: error
 
+  installer:
+    name: Build Inno Setup Installers
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist/zips
+          merge-multiple: true
+
+      - name: Ensure Inno Setup 6.3+ is installed
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc -and (Test-Path 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe')) {
+            $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          }
+          $needInstall = $true
+          if ($iscc) {
+            $ver = [version](Get-Item $iscc).VersionInfo.FileVersionRaw
+            Write-Host "Found ISCC $ver at $iscc"
+            if ($ver -ge [version]'6.3.0.0') { $needInstall = $false }
+          }
+          if ($needInstall) {
+            choco upgrade innosetup -y --no-progress
+            $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          }
+          "ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build installers for all 4 Windows ABIs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Select-String -Path 'Cargo.toml' -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          Write-Host "Building installers for BareSudo $version"
+
+          New-Item -ItemType Directory -Force -Path 'dist/installers' | Out-Null
+
+          $targets = @(
+            @{ Name = 'x86_64-pc-windows-msvc';  ArchAllowed = 'x64compatible'; ArchInstall64 = 'x64compatible' },
+            @{ Name = 'i686-pc-windows-msvc';    ArchAllowed = 'x86compatible'; ArchInstall64 = '' },
+            @{ Name = 'aarch64-pc-windows-msvc'; ArchAllowed = 'arm64';         ArchInstall64 = 'arm64' },
+            @{ Name = 'x86_64-pc-windows-gnu';   ArchAllowed = 'x64compatible'; ArchInstall64 = 'x64compatible' }
+          )
+
+          foreach ($t in $targets) {
+            $zip = "dist/zips/baresudo-$($t.Name).zip"
+            $stage = "dist/staging/$($t.Name)"
+            New-Item -ItemType Directory -Force -Path $stage | Out-Null
+            Expand-Archive -Path $zip -DestinationPath $stage -Force
+
+            $isccArgs = @(
+              "/DAppVersion=$version",
+              "/DTarget=$($t.Name)",
+              "/DBinDir=$PWD\$stage",
+              "/DArchAllowed=$($t.ArchAllowed)",
+              "/DOutputBaseFilename=baresudo-$($t.Name)-setup"
+            )
+            if ($t.ArchInstall64) {
+              $isccArgs += "/DArchInstall64=$($t.ArchInstall64)"
+            }
+            $isccArgs += 'installer\baresudo.iss'
+
+            Write-Host "Running ISCC for $($t.Name)..."
+            & $env:ISCC @isccArgs
+            if ($LASTEXITCODE -ne 0) {
+              throw "ISCC failed for $($t.Name) with exit code $LASTEXITCODE"
+            }
+          }
+
+          Get-ChildItem 'dist/installers' | Format-Table Name, Length
+
+      - name: Upload installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: baresudo-installers
+          path: dist/installers/*.exe
+          if-no-files-found: error
+
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, installer]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -111,7 +194,7 @@ jobs:
       - name: Generate checksums
         run: |
           cd dist
-          sha256sum *.zip > SHA256SUMS.txt
+          sha256sum *.zip *.exe > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create or update GitHub Release
@@ -120,4 +203,5 @@ jobs:
           generate_release_notes: true
           files: |
             dist/*.zip
+            dist/*.exe
             dist/SHA256SUMS.txt

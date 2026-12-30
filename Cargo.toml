@@ -1,6 +1,6 @@
 [package]
 name = "baresudo"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Minimal elevated Windows launcher written in Rust with a clean environment by default (fork/rewrite of MinSudo)"
 license = "MIT"

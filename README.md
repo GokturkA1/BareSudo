@@ -13,6 +13,15 @@ Like `MinSudo`, `BareSudo` lets you run elevated console apps inline inside a no
   - `aarch64-pc-windows-msvc`
   - `x86_64-pc-windows-gnu`
 
+## Installation
+
+Each GitHub Release provides both **portable `.zip` archives** and **Inno Setup installers** (`-setup.exe`) for all 4 Windows targets:
+
+- **Default install directory** (changeable in setup):
+  - `x86_64` / `aarch64`: `C:\Program Files\BareSudo`
+  - `i686` (x86 ABI): `C:\Program Files (x86)\BareSudo`
+- **System `PATH`:** Optional checkbox (enabled by default) that adds the install directory to the Machine `PATH` (`REG_EXPAND_SZ` preserved) and removes it cleanly on uninstall.
+
 ## What's New & Fixed vs. MinSudo
 
 | Feature / Behavior | `MinSudo` (`NanaRun`) | `BareSudo` |
