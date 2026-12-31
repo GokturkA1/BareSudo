@@ -52,6 +52,7 @@ Important caveats to understand:
   - `--AllowNet` grants only the `internetClient` capability — **local/private network (LAN) devices are not reachable** by default.
   - Because Windows grants `ALL APPLICATION PACKAGES` read access to `HKCU\Environment` by default, AppContainer processes can still **read** (not write) `HKCU\Environment` via Registry APIs even though `BareSudo` strips user variables from the environment block. Do not store secrets in `HKCU\Environment`.
   - `--CleanupAC` deletes the AppContainer profile and revokes `S-1-15-2-...` ACEs added on `--ShareDir` / `--Profile` **only if this run created the profile**. Pre-existing profiles (and their ACEs) are left untouched to prevent accidental data loss.
+- **Protected path guards (`--Sandbox` and `--ShareDir` / `--Profile`):** refuses drive roots, UNC roots and administrative drive shares (`\\host\C$\...`), system subtrees (`Windows`, `Program Files`, `ProgramData`, and env equivalents), `C:\Users`, `C:\Users\<name>`, `%USERPROFILE%`, `%PUBLIC%`, exact matches on standard profile folders (`Desktop`, `Documents`, `Downloads`, `Pictures`, `Videos`, `Music`, `AppData`, `AppData\Local`, `AppData\Roaming`, `AppData\Local\Temp`), full subtrees for `.ssh`, `.gnupg`, `.aws`, and `AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup`, and exact matches on `OneDrive` / `OneDriveConsumer` / `OneDriveCommercial` roots and their `Desktop`, `Documents`, `Pictures` children. Isolated subdirectories such as `Desktop\Clean\mybox` or `%TEMP%\bs_test` remain allowed.
 - **Across UAC (`Stage 0 → Stage 1`):** stdout/stderr redirections (`> file.txt`, pipes) do not reach the elevated child, and `--InheritEnv` inherits Stage 1's environment rather than shell-local variables set in Stage 0. Run from an already-elevated shell (or via Windows `sudo.exe --`) when piping or passing caller env vars.
 
 ## Usage
@@ -102,29 +103,34 @@ Options:
     to the given directory (creates AppData\Local\Temp and AppData\Roaming).
 
   --Sandbox=[Path]
-    Shorthand for a TinyBox-style sandbox: --Current --Restricted --Integrity=Low
-    --Profile=[Path] --KillOnClose, sets __COMPAT_LAYER=RunAsInvoker, and applies
-    a Low mandatory label (NO_WRITE_UP) to [Path].
+    Shorthand for a TinyBox-style write-restricted sandbox: --Current --Restricted
+    --Integrity=Low --Profile=[Path] --KillOnClose, sets __COMPAT_LAYER=RunAsInvoker,
+    grants the current user SID access, and applies a Low label (NO_WRITE_UP) to
+    [Path]. Reads and network remain open; use --AppContainer for read/net isolation.
 
   --AppContainer=[Name], -AC=[Name]
     Run inside a Windows AppContainer (blocks reading/writing user files and
-    network access by default; implies --Current and --KillOnClose, no UAC).
+    network access by default; uses an OS baseline env allowlist unless
+    --InheritEnv is set; implies --Current and --KillOnClose, no UAC).
 
   --AllowNet, -Net
-    Grant internetClient capability to --AppContainer (offline by default).
+    Grant internetClient capability only to --AppContainer (no LAN/private
+    network access; offline by default).
 
   --ShareDir=[Path], -Share=[Path]
     Grant read/execute access on [Path] to --AppContainer (repeatable; refuses
-    drive and system roots).
+    drive, system, and profile roots).
 
   --CleanupAC
-    Delete the AppContainer profile after the child process exits.
+    Delete the AppContainer profile and revoke ACEs added during this run if
+    (and only if) this run created the profile; pre-existing profiles are kept.
 
   --Env=[KEY=VALUE], -E=[KEY=VALUE]
     Override an environment variable (repeatable; empty value removes KEY).
 
   --InheritEnv, -IE
-    Inherit the caller's environment block instead of creating a clean one.
+    Inherit environment block instead of creating a clean one (note: across UAC,
+    inherits Stage 1's environment rather than shell-local Stage 0 variables).
 
   --KillOnClose, -K
     Attach child to a kill-on-close Job Object so descendants exit with BareSudo.

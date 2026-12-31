@@ -72,10 +72,15 @@ fn is_protected_normalized(norm: &str, extra_env_roots: &[String]) -> bool {
     if norm.is_empty() || norm == "\\" || (bytes.len() == 2 && bytes[1] == b':') {
         return true;
     }
-    // UNC server or share root (`\\server` or `\\server\share`).
+    // UNC server/share roots (`\\server` or `\\server\share`) and
+    // administrative drive shares (`\\host\C$`, `\\host\C$\...`).
     if let Some(after) = norm.strip_prefix("\\\\") {
         let parts: Vec<&str> = after.split('\\').filter(|p| !p.is_empty()).collect();
         if parts.len() <= 2 {
+            return true;
+        }
+        let share = parts[1].as_bytes();
+        if share.len() == 2 && share[0].is_ascii_alphabetic() && share[1] == b'$' {
             return true;
         }
     }
@@ -118,7 +123,7 @@ fn is_protected_normalized(norm: &str, extra_env_roots: &[String]) -> bool {
     false
 }
 
-fn is_protected_exact_profile_dir(norm: &str, user_profile: Option<&str>) -> bool {
+fn is_protected_profile_dir(norm: &str, user_profile: Option<&str>) -> bool {
     let Some(up) = user_profile else {
         return false;
     };
@@ -140,13 +145,53 @@ fn is_protected_exact_profile_dir(norm: &str, user_profile: Option<&str>) -> boo
         "appdata\\local",
         "appdata\\roaming",
         "appdata\\local\\temp",
+    ];
+    if sensitive_children
+        .iter()
+        .any(|sub| norm == format!("{up_norm}\\{sub}"))
+    {
+        return true;
+    }
+    let sensitive_subtrees = [
         ".ssh",
         ".gnupg",
         ".aws",
+        "appdata\\roaming\\microsoft\\windows\\start menu\\programs\\startup",
     ];
-    sensitive_children
+    sensitive_subtrees
         .iter()
-        .any(|sub| norm == format!("{up_norm}\\{sub}"))
+        .any(|sub| is_same_or_descendant(norm, &format!("{up_norm}\\{sub}")))
+}
+
+fn is_protected_onedrive_dir(norm: &str, onedrive_roots: &[String]) -> bool {
+    for root in onedrive_roots {
+        let root_norm = canonical_string_normalize(root);
+        if root_norm.is_empty() {
+            continue;
+        }
+        if norm == root_norm {
+            return true;
+        }
+        if ["desktop", "documents", "pictures"]
+            .iter()
+            .any(|sub| norm == format!("{root_norm}\\{sub}"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_onedrive_roots() -> Vec<String> {
+    let mut roots = Vec::new();
+    for var in ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"] {
+        if let Ok(val) = std::env::var(var)
+            && !val.is_empty()
+        {
+            roots.push(val);
+        }
+    }
+    roots
 }
 
 fn collect_system_subtree_roots() -> Vec<String> {
@@ -175,13 +220,17 @@ fn is_protected_system_path(path: &Path) -> bool {
 
     let env_roots = collect_system_subtree_roots();
     let user_profile = std::env::var("USERPROFILE").ok();
+    let onedrive_roots = collect_onedrive_roots();
     let public_dir = std::env::var("PUBLIC").ok();
 
     let check_one = |n: &str| -> bool {
         if is_protected_normalized(n, &env_roots) {
             return true;
         }
-        if is_protected_exact_profile_dir(n, user_profile.as_deref()) {
+        if is_protected_profile_dir(n, user_profile.as_deref()) {
+            return true;
+        }
+        if is_protected_onedrive_dir(n, &onedrive_roots) {
             return true;
         }
         if let Some(ref pub_dir) = public_dir
@@ -724,20 +773,97 @@ mod tests {
         assert!(is_protected_system_path(Path::new(r"C:\Users\ali")));
         assert!(is_protected_system_path(Path::new(r"\\server\share")));
         assert!(is_protected_system_path(Path::new(r"\\?\UNC\server\share")));
+        assert!(is_protected_system_path(Path::new(
+            r"\\localhost\C$\Windows"
+        )));
+        assert!(is_protected_system_path(Path::new(
+            r"\\127.0.0.1\C$\Users\ali"
+        )));
+        assert!(is_protected_system_path(Path::new(
+            r"\\?\UNC\localhost\C$\Windows"
+        )));
+        assert!(!is_protected_system_path(Path::new(
+            r"\\server\share\sandbox"
+        )));
+
+        if let Ok(host) = std::env::var("COMPUTERNAME")
+            && !host.is_empty()
+        {
+            assert!(is_protected_system_path(Path::new(&format!(
+                r"\\{host}\C$\Windows"
+            ))));
+        }
 
         if let Ok(up) = std::env::var("USERPROFILE") {
-            assert!(is_protected_system_path(Path::new(&up)));
-            assert!(is_protected_system_path(&Path::new(&up).join("Desktop")));
-            assert!(is_protected_system_path(&Path::new(&up).join("Documents")));
-            assert!(is_protected_system_path(&Path::new(&up).join(".ssh")));
-            assert!(is_protected_system_path(&Path::new(&up).join("AppData")));
-            // Isolated subdirectory under profile IS allowed.
+            let up_path = Path::new(&up);
+            assert!(is_protected_system_path(up_path));
+            assert!(is_protected_system_path(&up_path.join("Desktop")));
+            assert!(is_protected_system_path(&up_path.join("Documents")));
+            assert!(is_protected_system_path(&up_path.join(".ssh")));
+            assert!(is_protected_system_path(&up_path.join(r".ssh\keys")));
+            assert!(is_protected_system_path(&up_path.join(r".gnupg\keys")));
+            assert!(is_protected_system_path(&up_path.join(r".aws\cli")));
+            assert!(is_protected_system_path(&up_path.join("AppData")));
+            assert!(is_protected_system_path(&up_path.join(
+                r"AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
+            )));
+            assert!(is_protected_system_path(&up_path.join(
+                r"AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\sub"
+            )));
+            // Isolated subdirectories under profile/temp remain allowed.
             assert!(!is_protected_system_path(
-                &Path::new(&up).join("Desktop\\Clean\\mybox")
+                &up_path.join(r"Desktop\Clean\mybox")
+            ));
+            assert!(!is_protected_system_path(
+                &up_path.join(r"AppData\Local\Temp\bs_test")
             ));
         }
 
         assert!(!is_protected_system_path(Path::new(r"C:\Sandbox\Box1")));
+
+        for var in ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"] {
+            if let Ok(od) = std::env::var(var)
+                && !od.is_empty()
+            {
+                let od_path = Path::new(&od);
+                assert!(is_protected_system_path(od_path));
+                assert!(is_protected_system_path(&od_path.join("Desktop")));
+                assert!(is_protected_system_path(&od_path.join("Documents")));
+                assert!(is_protected_system_path(&od_path.join("Pictures")));
+                assert!(!is_protected_system_path(
+                    &od_path.join(r"Documents\Clean\mybox")
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn protects_onedrive_roots_and_redirected_children_exact() {
+        let roots = vec![r"C:\Users\ali\OneDrive".to_string()];
+        assert!(is_protected_onedrive_dir(
+            &canonical_string_normalize(r"C:\Users\ali\OneDrive"),
+            &roots
+        ));
+        assert!(is_protected_onedrive_dir(
+            &canonical_string_normalize(r"C:\Users\ali\OneDrive\Desktop"),
+            &roots
+        ));
+        assert!(is_protected_onedrive_dir(
+            &canonical_string_normalize(r"C:\Users\ali\OneDrive\Documents"),
+            &roots
+        ));
+        assert!(is_protected_onedrive_dir(
+            &canonical_string_normalize(r"C:\Users\ali\OneDrive\Pictures"),
+            &roots
+        ));
+        assert!(!is_protected_onedrive_dir(
+            &canonical_string_normalize(r"C:\Users\ali\OneDrive\Documents\Clean\mybox"),
+            &roots
+        ));
+        assert!(!is_protected_onedrive_dir(
+            &canonical_string_normalize(r"C:\Users\ali\OneDrive\Sandbox\mybox"),
+            &roots
+        ));
     }
 
     #[test]
