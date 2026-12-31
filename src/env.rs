@@ -73,6 +73,17 @@ impl EnvMap {
     }
 
     pub fn apply_profile(&mut self, root: &str) {
+        self.apply_profile_inner(root, true);
+    }
+
+    /// Sets `USERPROFILE`, `APPDATA`, `HOMEDRIVE`, and `HOMEPATH` without
+    /// overriding `LOCALAPPDATA`, `TEMP`, or `TMP` (used by `--AppContainer` so
+    /// Windows redirects temp files into the real `Packages\<name>\AC\Temp`).
+    pub fn apply_profile_no_local(&mut self, root: &str) {
+        self.apply_profile_inner(root, false);
+    }
+
+    fn apply_profile_inner(&mut self, root: &str, include_local_and_temp: bool) {
         let trimmed = if root.len() > 3 {
             root.trim_end_matches('\\')
         } else {
@@ -80,14 +91,16 @@ impl EnvMap {
         };
         let sep = if trimmed.ends_with('\\') { "" } else { "\\" };
         let appdata = format!("{trimmed}{sep}AppData\\Roaming");
-        let localappdata = format!("{trimmed}{sep}AppData\\Local");
-        let temp = format!("{localappdata}\\Temp");
 
         self.set("USERPROFILE", trimmed);
         self.set("APPDATA", &appdata);
-        self.set("LOCALAPPDATA", &localappdata);
-        self.set("TEMP", &temp);
-        self.set("TMP", &temp);
+        if include_local_and_temp {
+            let localappdata = format!("{trimmed}{sep}AppData\\Local");
+            let temp = format!("{localappdata}\\Temp");
+            self.set("LOCALAPPDATA", &localappdata);
+            self.set("TEMP", &temp);
+            self.set("TMP", &temp);
+        }
 
         let bytes = trimmed.as_bytes();
         if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
@@ -95,6 +108,19 @@ impl EnvMap {
             let rest = &trimmed[2..];
             self.set("HOMEPATH", if rest.is_empty() { "\\" } else { rest });
         }
+    }
+
+    /// Returns a new `EnvMap` keeping only variables whose names match `allowlist`
+    /// (locale-independent, case-insensitive).
+    pub fn filter_allowlist(&self, allowlist: &[&str]) -> Self {
+        let mut out = Self::default();
+        for key in allowlist {
+            let folded = fold_key(key);
+            if let Some((orig_name, val)) = self.entries.get(&folded) {
+                out.entries.insert(folded, (orig_name.clone(), val.clone()));
+            }
+        }
+        out
     }
 
     pub fn apply_overrides(&mut self, overrides: &[(String, String)]) {
@@ -180,5 +206,32 @@ mod tests {
         let mut map = EnvMap::default();
         map.set("i", "val");
         assert_eq!(map.get("I"), Some("val"));
+    }
+
+    #[test]
+    fn allowlist_and_profile_no_local_behave_correctly() {
+        let mut map = EnvMap::default();
+        map.set("SystemRoot", r"C:\Windows");
+        map.set("Path", r"C:\Windows\System32");
+        map.set("API_SECRET", "top-secret");
+        map.set("LOCALAPPDATA", r"C:\Users\alice\AppData\Local");
+        map.set("TEMP", r"C:\Users\alice\AppData\Local\Temp");
+
+        let mut filtered = map.filter_allowlist(&["SYSTEMROOT", "path", "LOCALAPPDATA", "TEMP"]);
+        assert_eq!(filtered.get("SystemRoot"), Some(r"C:\Windows"));
+        assert_eq!(filtered.get("Path"), Some(r"C:\Windows\System32"));
+        assert_eq!(filtered.get("API_SECRET"), None);
+
+        filtered.apply_profile_no_local(r"D:\AcBox");
+        assert_eq!(filtered.get("USERPROFILE"), Some(r"D:\AcBox"));
+        assert_eq!(filtered.get("APPDATA"), Some(r"D:\AcBox\AppData\Roaming"));
+        assert_eq!(
+            filtered.get("LOCALAPPDATA"),
+            Some(r"C:\Users\alice\AppData\Local")
+        );
+        assert_eq!(
+            filtered.get("TEMP"),
+            Some(r"C:\Users\alice\AppData\Local\Temp")
+        );
     }
 }

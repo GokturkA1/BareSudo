@@ -1,7 +1,10 @@
 use std::ffi::c_void;
 use std::ptr;
 
-use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    GENERIC_READ, GENERIC_WRITE, GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT,
+    INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::Security::{
     SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
 };
@@ -21,9 +24,10 @@ use windows_sys::Win32::System::SystemServices::MAXIMUM_ALLOWED;
 use windows_sys::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, CreateProcessW,
     DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
-    InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_JOB_LIST,
-    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, STARTUPINFOEXW, STARTUPINFOW,
-    UpdateProcThreadAttribute, WaitForSingleObject,
+    InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+    PROCESS_INFORMATION, STARTUPINFOEXW, STARTUPINFOW, UpdateProcThreadAttribute,
+    WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{
     SEE_MASK_NO_CONSOLE, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
@@ -40,6 +44,58 @@ use crate::win32::{
 
 // `SE_GROUP_ENABLED` = 0x0000_0004
 const SE_GROUP_ENABLED_U32: u32 = 4;
+
+// Minimal OS baseline variables passed to AppContainer children when `--InheritEnv`
+// is not specified, preventing `HKCU\Environment` secrets from entering the env block.
+const APP_CONTAINER_ENV_ALLOWLIST: &[&str] = &[
+    "SystemRoot",
+    "SystemDrive",
+    "windir",
+    "ComSpec",
+    "OS",
+    "Path",
+    "PATHEXT",
+    "PROCESSOR_ARCHITECTURE",
+    "PROCESSOR_IDENTIFIER",
+    "NUMBER_OF_PROCESSORS",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramW6432",
+    "ProgramData",
+    "CommonProgramFiles",
+    "CommonProgramFiles(x86)",
+    "CommonProgramW6432",
+    "DriverData",
+    "PSModulePath",
+    "PUBLIC",
+    "ALLUSERSPROFILE",
+    "COMPUTERNAME",
+    "USERNAME",
+    "USERDOMAIN",
+    "LOCALAPPDATA",
+    "TEMP",
+    "TMP",
+];
+
+/// Collects valid, deduplicated, inheritable standard handles (`stdin`/`stdout`/`stderr`)
+/// so `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` prevents leaking unrelated caller handles.
+fn collect_inheritable_std_handles() -> Vec<HANDLE> {
+    let mut handles: Vec<HANDLE> = Vec::with_capacity(3);
+    for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: Querying standard handle is always safe.
+        let h = unsafe { GetStdHandle(id) };
+        if h.is_null() || h == INVALID_HANDLE_VALUE {
+            continue;
+        }
+        let mut flags = 0u32;
+        // SAFETY: Checking `HANDLE_FLAG_INHERIT` on a non-null handle.
+        let ok = unsafe { GetHandleInformation(h, &mut flags) };
+        if ok != 0 && (flags & HANDLE_FLAG_INHERIT) != 0 && !handles.contains(&h) {
+            handles.push(h);
+        }
+    }
+    handles
+}
 
 fn rebind_console_std_handles() {
     let sa = SECURITY_ATTRIBUTES {
@@ -266,6 +322,28 @@ impl OwnedAttrList {
         Ok(())
     }
 
+    fn set_handle_list(&mut self, handles: &mut [HANDLE]) -> Result<(), String> {
+        if handles.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: `handles` slice lives until `CreateProcess*` returns.
+        let ok = unsafe {
+            UpdateProcThreadAttribute(
+                self.0.as_mut_ptr().cast(),
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                handles.as_mut_ptr().cast(),
+                std::mem::size_of_val(handles),
+                ptr::null_mut(),
+                ptr::null(),
+            )
+        };
+        if ok == 0 {
+            return Err(last_error("UpdateProcThreadAttribute(HANDLE_LIST)"));
+        }
+        Ok(())
+    }
+
     fn as_mut_ptr(&mut self) -> *mut c_void {
         self.0.as_mut_ptr().cast()
     }
@@ -283,11 +361,15 @@ impl Drop for OwnedAttrList {
 }
 
 fn run_app_container(opts: &RunOptions, ac_name: &str) -> Result<i32, String> {
-    let ac = AppContainerProfile::create_or_open(ac_name, opts.allow_net, opts.cleanup_ac)?;
+    let mut ac = AppContainerProfile::create_or_open(ac_name, opts.allow_net, opts.cleanup_ac)?;
 
     let profile_dir = if let Some(prof) = &opts.profile {
         let dir = prepare_profile_dirs(prof, false)?;
         ac.grant_full_dir(&dir)?;
+        if !ac.folder_path.is_empty() {
+            let temp = format!("{}\\Temp", ac.folder_path);
+            let _ = std::fs::create_dir_all(&temp);
+        }
         dir
     } else if !ac.folder_path.is_empty() {
         let temp = format!("{}\\Temp", ac.folder_path);
@@ -311,15 +393,27 @@ fn run_app_container(opts: &RunOptions, ac_name: &str) -> Result<i32, String> {
 
     if opts.verbose {
         let net = if opts.allow_net {
-            "internetClient"
+            "internetClient (no LAN/private network)"
         } else {
             "blocked"
         };
         eprintln!("[Info] Mode: AppContainer");
-        eprintln!("[Info] AppContainer: {} ({})", ac.name, ac.sid_string);
+        eprintln!(
+            "[Info] AppContainer: {} ({}, created_new={})",
+            ac.name, ac.sid_string, ac.created_new
+        );
         eprintln!("[Info] Folder: {}", ac.folder_path);
         eprintln!("[Info] Network: {net}");
-        eprintln!("[Info] CleanupOnExit: {}", ac.cleanup_ac_label());
+        eprintln!(
+            "[Info] CleanupOnExit: {}",
+            ac.cleanup_on_drop && ac.created_new
+        );
+        if ac.cleanup_on_drop && !ac.created_new {
+            eprintln!(
+                "[Info] Note: --CleanupAC will not delete pre-existing AppContainer profile '{}'.",
+                ac.name
+            );
+        }
         eprintln!("[Info] Job: kill-on-close");
         eprintln!("[Info] WorkDir: {work_dir}");
         eprintln!("[Info] Command: {}", opts.command);
@@ -328,14 +422,18 @@ fn run_app_container(opts: &RunOptions, ac_name: &str) -> Result<i32, String> {
     let current_token = open_current_process_token(MAXIMUM_ALLOWED)?;
     let raw_env = create_raw_env_block(&current_token, opts.inherit_env)?;
     // SAFETY: `raw_env` points to a valid double-NUL-terminated UTF-16 block.
-    let mut env_map = unsafe { EnvMap::from_utf16_block(raw_env.as_ptr().cast()) };
+    let parsed_env = unsafe { EnvMap::from_utf16_block(raw_env.as_ptr().cast()) };
+    let mut env_map = if opts.inherit_env {
+        parsed_env
+    } else {
+        parsed_env.filter_allowlist(APP_CONTAINER_ENV_ALLOWLIST)
+    };
     if !profile_dir.is_empty() {
         if opts.profile.is_some() {
-            env_map.apply_profile(&profile_dir);
+            // Keep `LOCALAPPDATA`/`TEMP`/`TMP` untouched so Windows redirects them
+            // into the real `Packages\<name>\AC\Temp` directory created above.
+            env_map.apply_profile_no_local(&profile_dir);
         } else {
-            // Windows automatically redirects `LOCALAPPDATA` / `TEMP` / `TMP`
-            // into `Packages\<name>\AC\Temp` for AppContainer processes, so
-            // overriding them to `...\AC` would double the suffix.
             env_map.set("USERPROFILE", &profile_dir);
         }
     }
@@ -364,9 +462,17 @@ fn run_app_container(opts: &RunOptions, ac_name: &str) -> Result<i32, String> {
 
     let job = create_kill_on_close_job()?;
     let mut job_handle = job.as_raw();
-    let mut attrs = OwnedAttrList::new(2)?;
+    let mut std_handles = collect_inheritable_std_handles();
+    let attr_count = 2 + u32::from(!std_handles.is_empty());
+    let mut attrs = OwnedAttrList::new(attr_count)?;
     attrs.set_security_capabilities(&mut sec_caps)?;
     attrs.set_job(&mut job_handle)?;
+    let inherit_handles = if std_handles.is_empty() {
+        0
+    } else {
+        attrs.set_handle_list(&mut std_handles)?;
+        1
+    };
 
     // SAFETY: `STARTUPINFOEXW` and `PROCESS_INFORMATION` are valid when zero-initialized.
     let mut startup_ex: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
@@ -383,14 +489,14 @@ fn run_app_container(opts: &RunOptions, ac_name: &str) -> Result<i32, String> {
     };
 
     // SAFETY: `cmd_wide` is mutable NUL-terminated; `custom_env_block` is sorted double-NUL UTF-16;
-    // `startup_ex` references live `sec_caps`, `caps_vec`, `ac.sid`, and `job_handle`.
+    // `startup_ex` references live `sec_caps`, `caps_vec`, `ac.sid`, `job_handle`, and `std_handles`.
     let ok = unsafe {
         CreateProcessW(
             ptr::null(),
             cmd_wide.as_mut_ptr(),
             ptr::null(),
             ptr::null(),
-            1,
+            inherit_handles,
             CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
             custom_env_block.as_ptr().cast(),
             cwd_wide.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
@@ -408,16 +514,6 @@ fn run_app_container(opts: &RunOptions, ac_name: &str) -> Result<i32, String> {
     let process = OwnedHandle::from_raw(proc_info.hProcess)
         .ok_or_else(|| "CreateProcessW returned null process handle".to_string())?;
     wait_and_exit_code(&process)
-}
-
-trait AcLabel {
-    fn cleanup_ac_label(&self) -> bool;
-}
-
-impl AcLabel for AppContainerProfile {
-    fn cleanup_ac_label(&self) -> bool {
-        self.cleanup_on_drop
-    }
 }
 
 fn run_stage1(opts: &RunOptions, work_dir: &str) -> Result<i32, String> {
@@ -508,12 +604,21 @@ fn run_stage1(opts: &RunOptions, work_dir: &str) -> Result<i32, String> {
         None
     };
 
+    let mut std_handles = collect_inheritable_std_handles();
+    let inherit_handles = i32::from(!std_handles.is_empty());
+    let attr_count = u32::from(_job.is_some()) + u32::from(!std_handles.is_empty());
+
     let mut job_handle_storage: HANDLE;
-    let mut attr_list = if let Some(job) = &_job {
+    let mut attr_list = if attr_count > 0 {
         creation_flags |= EXTENDED_STARTUPINFO_PRESENT;
-        job_handle_storage = job.as_raw();
-        let mut list = OwnedAttrList::new(1)?;
-        list.set_job(&mut job_handle_storage)?;
+        let mut list = OwnedAttrList::new(attr_count)?;
+        if let Some(job) = &_job {
+            job_handle_storage = job.as_raw();
+            list.set_job(&mut job_handle_storage)?;
+        }
+        if !std_handles.is_empty() {
+            list.set_handle_list(&mut std_handles)?;
+        }
         Some(list)
     } else {
         None
@@ -537,7 +642,7 @@ fn run_stage1(opts: &RunOptions, work_dir: &str) -> Result<i32, String> {
                 cmd_wide.as_mut_ptr(),
                 ptr::null(),
                 ptr::null(),
-                1,
+                inherit_handles,
                 creation_flags,
                 env_ptr,
                 cwd_wide.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
@@ -558,7 +663,7 @@ fn run_stage1(opts: &RunOptions, work_dir: &str) -> Result<i32, String> {
                 cmd_wide.as_mut_ptr(),
                 ptr::null(),
                 ptr::null(),
-                1,
+                inherit_handles,
                 creation_flags,
                 env_ptr,
                 cwd_wide.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
@@ -582,7 +687,37 @@ fn run_stage1(opts: &RunOptions, work_dir: &str) -> Result<i32, String> {
 
 fn run_stage0(opts: &RunOptions, work_dir: &str) -> Result<i32, String> {
     let exe_path = get_module_path()?;
-    let params = build_stage1_args(opts, work_dir);
+
+    // Resolve relative paths BEFORE crossing UAC, because the elevated Stage 1
+    // process often starts in `C:\Windows\System32`.
+    let mut stage1_opts = opts.clone();
+    let abs_work_dir = if work_dir.is_empty() {
+        String::new()
+    } else {
+        crate::sandbox::resolve_absolute_dir(work_dir)?
+            .to_string_lossy()
+            .into_owned()
+    };
+    if let Some(ref prof) = opts.profile {
+        stage1_opts.profile = Some(
+            crate::sandbox::resolve_absolute_dir(prof)?
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    if let Some(ref sb) = opts.sandbox {
+        stage1_opts.sandbox = Some(
+            crate::sandbox::resolve_absolute_dir(sb)?
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    stage1_opts.share_dirs = opts
+        .share_dirs
+        .iter()
+        .map(|s| crate::sandbox::resolve_absolute_dir(s).map(|p| p.to_string_lossy().into_owned()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let params = build_stage1_args(&stage1_opts, &abs_work_dir);
 
     if opts.verbose {
         let env_mode = if opts.inherit_env {
@@ -593,7 +728,12 @@ fn run_stage0(opts: &RunOptions, work_dir: &str) -> Result<i32, String> {
         eprintln!("[Info] Stage 0 (non-elevated)");
         eprintln!("[Info] Token: {}", opts.token_source.label());
         eprintln!("[Info] Environment: {env_mode}");
-        eprintln!("[Info] WorkDir: {work_dir}");
+        if opts.inherit_env {
+            eprintln!(
+                "[Info] Note: --InheritEnv across UAC inherits Stage 1's environment, not shell-local Stage 0 variables."
+            );
+        }
+        eprintln!("[Info] WorkDir: {abs_work_dir}");
         eprintln!("[Info] Command: {}", opts.command);
     }
 

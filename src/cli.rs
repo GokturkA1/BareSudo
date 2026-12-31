@@ -52,29 +52,34 @@ Options:
     to the given directory (creates AppData\\Local\\Temp and AppData\\Roaming).
 
   --Sandbox=[Path]
-    Shorthand for a TinyBox-style sandbox: --Current --Restricted --Integrity=Low
-    --Profile=[Path] --KillOnClose, sets __COMPAT_LAYER=RunAsInvoker, and applies
-    a Low mandatory label (NO_WRITE_UP) to [Path].
+    Shorthand for a TinyBox-style write-restricted sandbox: --Current --Restricted
+    --Integrity=Low --Profile=[Path] --KillOnClose, sets __COMPAT_LAYER=RunAsInvoker,
+    grants the current user SID access, and applies a Low label (NO_WRITE_UP) to
+    [Path]. Reads and network remain open; use --AppContainer for read/net isolation.
 
   --AppContainer=[Name], -AC=[Name]
     Run inside a Windows AppContainer (blocks reading/writing user files and
-    network access by default; implies --Current and --KillOnClose, no UAC).
+    network access by default; uses an OS baseline env allowlist unless
+    --InheritEnv is set; implies --Current and --KillOnClose, no UAC).
 
   --AllowNet, -Net
-    Grant internetClient capability to --AppContainer (offline by default).
+    Grant internetClient capability only to --AppContainer (no LAN/private
+    network access; offline by default).
 
   --ShareDir=[Path], -Share=[Path]
     Grant read/execute access on [Path] to --AppContainer (repeatable; refuses
-    drive and system roots).
+    drive, system, and profile roots).
 
   --CleanupAC
-    Delete the AppContainer profile after the child process exits.
+    Delete the AppContainer profile and revoke ACEs added during this run if
+    (and only if) this run created the profile; pre-existing profiles are kept.
 
   --Env=[KEY=VALUE], -E=[KEY=VALUE]
     Override an environment variable (repeatable; empty value removes KEY).
 
   --InheritEnv, -IE
-    Inherit the caller's environment block instead of creating a clean one.
+    Inherit environment block instead of creating a clean one (note: across UAC,
+    inherits Stage 1's environment rather than shell-local Stage 0 variables).
 
   --KillOnClose, -K
     Attach child to a kill-on-close Job Object so descendants exit with BareSudo.

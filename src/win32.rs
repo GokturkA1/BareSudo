@@ -2,11 +2,14 @@ use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::OsStringExt;
 use std::ptr;
 
-use windows_sys::Win32::Foundation::LocalFree;
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::Security::{
-    GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
 };
+use windows_sys::Win32::Security::{
+    CopySid, GetLengthSid, GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
+    TokenElevation, TokenUser,
+};
+use windows_sys::Win32::Storage::FileSystem::GetFullPathNameW;
 use windows_sys::Win32::System::Diagnostics::Debug::{
     FORMAT_MESSAGE_ALLOCATE_BUFFER, FORMAT_MESSAGE_FROM_SYSTEM, FORMAT_MESSAGE_IGNORE_INSERTS,
     FormatMessageW,
@@ -14,9 +17,12 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 use windows_sys::Win32::System::Environment::{DestroyEnvironmentBlock, GetCommandLineW};
 use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows_sys::Win32::System::RemoteDesktop::{
-    WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW, WTSActive, WTSEnumerateSessionsW, WTSFreeMemory,
+    ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW, WTSActive,
+    WTSEnumerateSessionsW, WTSFreeMemory,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken, SetThreadToken};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentProcessId, OpenProcessToken, SetThreadToken,
+};
 
 pub struct OwnedHandle(HANDLE);
 
@@ -154,6 +160,26 @@ pub fn get_module_path() -> Result<String, String> {
         .into_owned())
 }
 
+pub fn get_full_path_name(raw: &str) -> Result<String, String> {
+    let wide = to_wide_null(raw);
+    let mut buf = vec![0u16; 32768];
+    // SAFETY: `wide` is NUL-terminated UTF-16; `buf` holds `buf.len()` writable UTF-16 units.
+    let len = unsafe {
+        GetFullPathNameW(
+            wide.as_ptr(),
+            buf.len() as u32,
+            buf.as_mut_ptr(),
+            ptr::null_mut(),
+        )
+    };
+    if len == 0 || (len as usize) >= buf.len() {
+        return Err(last_error(&format!("GetFullPathNameW({raw})")));
+    }
+    Ok(OsString::from_wide(&buf[..len as usize])
+        .to_string_lossy()
+        .into_owned())
+}
+
 pub fn get_current_dir_string() -> String {
     std::env::current_dir()
         .map(|p| p.to_string_lossy().into_owned())
@@ -191,7 +217,6 @@ pub fn win32_error(api: &str, code: u32) -> String {
             out
         }
     } else {
-        // Retry with system default language if en-US resource is absent.
         let mut fallback_ptr: *mut u16 = ptr::null_mut();
         // SAFETY: Same contract as above.
         let fb_len = unsafe {
@@ -256,7 +281,16 @@ pub fn is_current_process_elevated() -> Result<bool, String> {
     Ok(elevation.TokenIsElevated != 0)
 }
 
+/// Returns the caller's own session ID via `ProcessIdToSessionId` (avoiding
+/// multi-user/RDP ambiguity), falling back to the first `WTSActive` session.
 pub fn get_active_session_id() -> u32 {
+    let mut session_id = 0u32;
+    // SAFETY: `GetCurrentProcessId` is always safe; `session_id` is a valid out-param.
+    let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session_id) };
+    if ok != 0 {
+        return session_id;
+    }
+
     let mut info_ptr: *mut WTS_SESSION_INFOW = ptr::null_mut();
     let mut count = 0u32;
     // SAFETY: `WTSEnumerateSessionsW` initializes `info_ptr` and `count` on success.
@@ -275,4 +309,58 @@ pub fn get_active_session_id() -> u32 {
         }
     }
     0
+}
+
+/// Copies the current process token's user SID into an owned byte buffer.
+pub fn get_current_user_sid() -> Result<Vec<u8>, String> {
+    let mut raw_token: HANDLE = ptr::null_mut();
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle.
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) };
+    if ok == 0 {
+        return Err(last_error("OpenProcessToken(TOKEN_QUERY)"));
+    }
+    let token = OwnedHandle::from_raw(raw_token)
+        .ok_or_else(|| "OpenProcessToken returned null handle".to_string())?;
+
+    let mut needed = 0u32;
+    // SAFETY: Probing required buffer size for `TokenUser`.
+    unsafe {
+        GetTokenInformation(token.as_raw(), TokenUser, ptr::null_mut(), 0, &mut needed);
+    }
+    // SAFETY: Checking expected `ERROR_INSUFFICIENT_BUFFER`.
+    let err = unsafe { GetLastError() };
+    if err != ERROR_INSUFFICIENT_BUFFER || needed == 0 {
+        return Err(win32_error("GetTokenInformation(TokenUser size)", err));
+    }
+
+    let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+    let mut buf = vec![0usize; words];
+    // SAFETY: `buf` is pointer-aligned and holds at least `needed` bytes.
+    let ok = unsafe {
+        GetTokenInformation(
+            token.as_raw(),
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            (buf.len() * std::mem::size_of::<usize>()) as u32,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return Err(last_error("GetTokenInformation(TokenUser)"));
+    }
+
+    // SAFETY: `GetTokenInformation(TokenUser)` initialized a valid `TOKEN_USER` with valid SID.
+    unsafe {
+        let tu = &*(buf.as_ptr().cast::<TOKEN_USER>());
+        let sid_len = GetLengthSid(tu.User.Sid);
+        if sid_len == 0 {
+            return Err("GetLengthSid returned 0".to_string());
+        }
+        let mut sid_copy = vec![0u8; sid_len as usize];
+        let ok = CopySid(sid_len, sid_copy.as_mut_ptr().cast(), tu.User.Sid);
+        if ok == 0 {
+            return Err(last_error("CopySid"));
+        }
+        Ok(sid_copy)
+    }
 }

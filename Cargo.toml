@@ -1,6 +1,6 @@
 [package]
 name = "baresudo"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 description = "Minimal Windows launcher written in Rust with clean env, multi-token elevation, integrity control, and Low/AppContainer sandboxing (fork/rewrite of MinSudo/TinyBox)"
 license = "MIT"

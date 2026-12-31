@@ -30,9 +30,10 @@ Each GitHub Release provides both **portable `.zip` archives** and **Inno Setup 
 | Default environment | Inherits caller (`CurrentToken, TRUE`) — leaks `USERPROFILE` & user vars | Clean (`Token, FALSE`) + profile override | **Clean/bare** (`TargetToken, FALSE`); opt-in `--InheritEnv` / `-IE` |
 | Env var overrides | — | Hardcoded profile paths + `RunAsInvoker` | **`--Env=KEY=VAL`** (repeatable, empty removes key) + **`--Profile=[Path]`** |
 | Token sources | Admin, `SYSTEM`, `TrustedInstaller` | Current token only | Admin, **`Current`**, `SYSTEM`, `TrustedInstaller`, **`--Service=[Name]`**, **`--Pid=[PID]`** |
-| Write isolation | — | `DISABLE_MAX_PRIVILEGE` + `Low` + folder `Low` SACL | **`--Restricted`**, **`--Integrity=[Level]`**, **`--Sandbox=[Path]`** (refuses drive/system roots) |
-| **Read + network isolation** | — | — | **`--AppContainer=[Name]`** (blocks user file reads/writes & network by default; opt-in **`--AllowNet`**, read-only **`--ShareDir=[Path]`**, **`--CleanupAC`**) |
+| Write isolation | — | `DISABLE_MAX_PRIVILEGE` + `Low` + `Authenticated Users` + `Low` SACL | **`--Restricted`**, **`--Integrity=[Level]`**, **`--Sandbox=[Path]`** (current user SID only; canonicalized subtree/profile guards) |
+| **Read + network isolation** | — | — | **`--AppContainer=[Name]`** (blocks user file reads/writes & network by default; OS env allowlist; opt-in **`--AllowNet`**, read-only **`--ShareDir=[Path]`**, safe **`--CleanupAC`**) |
 | Custom command in sandbox | — | `cmd.exe` only (`Startup.cmd`) | Any command (defaults to `cmd.exe`) |
+| Handle inheritance | Unfiltered | Unfiltered | **`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`** (`stdin`/`stdout`/`stderr` only) |
 | Kill-on-close Job Object | — | Always on (`PROC_THREAD_ATTRIBUTE_JOB_LIST`) | Opt-in **`--KillOnClose`** (`-K`), enabled by `--Sandbox` & `--AppContainer` |
 | Root `WorkDir` (`C:\`) | Strips trailing `\` (`C:\` → `C:`) | Strips trailing `\` | Preserves drive (`C:\`) & UNC (`\\server\share\`) roots |
 | Console attachment | Unconditional `FreeConsole()` | Runs directly (no elevation) | `--__AttachParent` + `CONIN$`/`CONOUT$` rebind for Stage 0 → 1; preserves pipes on direct Stage 1 |
@@ -41,7 +42,17 @@ Each GitHub Release provides both **portable `.zip` archives** and **Inno Setup 
 
 ## Security Note
 
-`BareSudo` does **not** bypass UAC or escalate unprivileged accounts. `SYSTEM`, `TrustedInstaller`, `--Service`, and `--Pid` modes require an already-elevated Administrator token (or explicit UAC consent). `--AppContainer` and `--Sandbox` help isolate untrusted CLI binaries you intentionally launch inside them, though they are not a replacement for a full VM / Windows Sandbox against kernel or sandbox-escape exploits.
+`BareSudo` does **not** bypass UAC or escalate unprivileged accounts. `SYSTEM`, `TrustedInstaller`, `--Service`, and `--Pid` modes require an already-elevated Administrator token (or explicit UAC consent).
+
+Important caveats to understand:
+- **Handle inheritance:** child processes only receive deduplicated inheritable `stdin`/`stdout`/`stderr` handles via `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`.
+- **`--Sandbox`** primarily restricts **writes** (via `Low` integrity + `DISABLE_MAX_PRIVILEGE` + current-user-only folder grant + `NO_WRITE_UP` label). **Reads and network remain open**, and the child shares the caller's console.
+- **`--AppContainer`** restricts **reads, writes, and network** by default (offline; opt-in `--AllowNet` and read-only `--ShareDir`), and passes only a minimal OS baseline **environment allowlist** (unless `--InheritEnv` is explicitly set). It is well suited for isolating CLI binaries you intentionally launch inside it, **not** a substitute for a full VM / Windows Sandbox against kernel or sandbox-escape exploits.
+  - Because the child shares the caller's console, consider console input-injection risk if running hostile interactive binaries.
+  - `--AllowNet` grants only the `internetClient` capability — **local/private network (LAN) devices are not reachable** by default.
+  - Because Windows grants `ALL APPLICATION PACKAGES` read access to `HKCU\Environment` by default, AppContainer processes can still **read** (not write) `HKCU\Environment` via Registry APIs even though `BareSudo` strips user variables from the environment block. Do not store secrets in `HKCU\Environment`.
+  - `--CleanupAC` deletes the AppContainer profile and revokes `S-1-15-2-...` ACEs added on `--ShareDir` / `--Profile` **only if this run created the profile**. Pre-existing profiles (and their ACEs) are left untouched to prevent accidental data loss.
+- **Across UAC (`Stage 0 → Stage 1`):** stdout/stderr redirections (`> file.txt`, pipes) do not reach the elevated child, and `--InheritEnv` inherits Stage 1's environment rather than shell-local variables set in Stage 0. Run from an already-elevated shell (or via Windows `sudo.exe --`) when piping or passing caller env vars.
 
 ## Usage
 

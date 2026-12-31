@@ -5,9 +5,9 @@ use std::ptr;
 
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HANDLE, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetSecurityInfo, SE_FILE_OBJECT,
-    SetEntriesInAclW, SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN,
-    TRUSTEE_IS_WELL_KNOWN_GROUP,
+    ConvertSidToStringSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetSecurityInfo, REVOKE_ACCESS,
+    SE_FILE_OBJECT, SetEntriesInAclW, SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN,
+    TRUSTEE_IS_USER,
 };
 use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile,
@@ -17,8 +17,7 @@ use windows_sys::Win32::Security::{
     ACL, ACL_REVISION, AddMandatoryAce, CONTAINER_INHERIT_ACE, CreateWellKnownSid,
     DACL_SECURITY_INFORMATION, FreeSid, InitializeAcl, LABEL_SECURITY_INFORMATION,
     OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-    SYSTEM_MANDATORY_LABEL_ACE, WinAuthenticatedUserSid, WinCapabilityInternetClientSid,
-    WinLowLabelSid,
+    SYSTEM_MANDATORY_LABEL_ACE, WinCapabilityInternetClientSid, WinLowLabelSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ALL_ACCESS, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_EXECUTE,
@@ -28,47 +27,189 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::SystemServices::SYSTEM_MANDATORY_LABEL_NO_WRITE_UP;
 
-use crate::win32::{OwnedHandle, last_error, to_wide_null, wide_ptr_to_string, win32_error};
+use crate::win32::{
+    OwnedHandle, get_current_user_sid, get_full_path_name, last_error, to_wide_null,
+    wide_ptr_to_string, win32_error,
+};
 
 // `HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)` = 0x800700B7
 const HRESULT_ALREADY_EXISTS: i32 = 0x8007_00B7_u32 as i32;
 
-fn is_protected_system_path(path: &Path) -> bool {
-    let norm = path.to_string_lossy().trim_end_matches('\\').to_lowercase();
+/// Strips `\\?\`, `\\.\`, and `\\?\UNC\` prefixes, converts `/` to `\`,
+/// removes trailing backslashes, and lowercases (locale-independent).
+fn canonical_string_normalize(raw: &str) -> String {
+    let mut s = raw.replace('/', "\\");
+    if let Some(rest) = s
+        .strip_prefix("\\\\?\\UNC\\")
+        .or_else(|| s.strip_prefix("\\\\?\\unc\\"))
+    {
+        s = format!("\\\\{rest}");
+    } else if let Some(rest) = s
+        .strip_prefix("\\\\?\\")
+        .or_else(|| s.strip_prefix("\\\\.\\"))
+    {
+        s = rest.to_string();
+    }
+    let trimmed = s.trim_end_matches('\\');
+    trimmed.to_lowercase()
+}
+
+fn is_same_or_descendant(norm: &str, root_norm: &str) -> bool {
+    if root_norm.is_empty() {
+        return false;
+    }
+    if norm == root_norm {
+        return true;
+    }
+    norm.len() > root_norm.len()
+        && norm.starts_with(root_norm)
+        && norm.as_bytes()[root_norm.len()] == b'\\'
+}
+
+fn is_protected_normalized(norm: &str, extra_env_roots: &[String]) -> bool {
     let bytes = norm.as_bytes();
+    // Empty, lone `\`, or drive root (`c:`, `d:`, ...).
     if norm.is_empty() || norm == "\\" || (bytes.len() == 2 && bytes[1] == b':') {
         return true;
     }
-    let protected_exact = [
-        "c:\\windows",
-        "c:\\windows\\system32",
-        "c:\\program files",
-        "c:\\program files (x86)",
-        "c:\\programdata",
-        "c:\\users",
-    ];
-    if protected_exact.contains(&norm.as_str()) {
-        return true;
-    }
+    // UNC server or share root (`\\server` or `\\server\share`).
     if let Some(after) = norm.strip_prefix("\\\\") {
         let parts: Vec<&str> = after.split('\\').filter(|p| !p.is_empty()).collect();
         if parts.len() <= 2 {
             return true;
         }
     }
+
+    // Block entire subtrees of system roots.
+    for base in [
+        "c:\\windows",
+        "c:\\program files",
+        "c:\\program files (x86)",
+        "c:\\programdata",
+    ] {
+        if is_same_or_descendant(norm, base) {
+            return true;
+        }
+    }
+
+    // Block `C:\Users` and any direct user profile root `C:\Users\<name>`.
+    if let Some(rest) = norm.strip_prefix("c:\\users") {
+        if rest.is_empty() {
+            return true;
+        }
+        if let Some(after_slash) = rest.strip_prefix('\\')
+            && !after_slash.contains('\\')
+        {
+            return true;
+        }
+    }
+
+    // Dynamic env roots (handles non-C: system drives and custom profile locations).
+    for env_root in extra_env_roots {
+        let r = canonical_string_normalize(env_root);
+        if r.is_empty() {
+            continue;
+        }
+        if is_same_or_descendant(norm, &r) {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn is_protected_exact_profile_dir(norm: &str, user_profile: Option<&str>) -> bool {
+    let Some(up) = user_profile else {
+        return false;
+    };
+    let up_norm = canonical_string_normalize(up);
+    if up_norm.is_empty() {
+        return false;
+    }
+    if norm == up_norm {
+        return true;
+    }
+    let sensitive_children = [
+        "desktop",
+        "documents",
+        "downloads",
+        "pictures",
+        "videos",
+        "music",
+        "appdata",
+        "appdata\\local",
+        "appdata\\roaming",
+        "appdata\\local\\temp",
+        ".ssh",
+        ".gnupg",
+        ".aws",
+    ];
+    sensitive_children
+        .iter()
+        .any(|sub| norm == format!("{up_norm}\\{sub}"))
+}
+
+fn collect_system_subtree_roots() -> Vec<String> {
+    let mut roots = Vec::new();
+    for var in [
+        "SystemRoot",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+        "ProgramData",
+    ] {
+        if let Ok(val) = std::env::var(var)
+            && !val.is_empty()
+        {
+            roots.push(val);
+        }
+    }
+    roots
+}
+
+fn is_protected_system_path(path: &Path) -> bool {
+    // 1) Resolve `.` / `..` / `/` / relative paths via Win32 `GetFullPathNameW`.
+    let raw = path.to_string_lossy();
+    let full = get_full_path_name(&raw).unwrap_or_else(|_| raw.into_owned());
+    let norm_full = canonical_string_normalize(&full);
+
+    let env_roots = collect_system_subtree_roots();
+    let user_profile = std::env::var("USERPROFILE").ok();
+    let public_dir = std::env::var("PUBLIC").ok();
+
+    let check_one = |n: &str| -> bool {
+        if is_protected_normalized(n, &env_roots) {
+            return true;
+        }
+        if is_protected_exact_profile_dir(n, user_profile.as_deref()) {
+            return true;
+        }
+        if let Some(ref pub_dir) = public_dir
+            && n == canonical_string_normalize(pub_dir)
+        {
+            return true;
+        }
+        false
+    };
+
+    if check_one(&norm_full) {
+        return true;
+    }
+
+    // 2) If the path exists, also canonicalize to catch symlinks/junctions.
+    if let Ok(canon) = fs::canonicalize(&full) {
+        let norm_canon = canonical_string_normalize(&canon.to_string_lossy());
+        if check_one(&norm_canon) {
+            return true;
+        }
+    }
+
     false
 }
 
 pub fn resolve_absolute_dir(raw: &str) -> Result<PathBuf, String> {
-    let p = Path::new(raw);
-    let abs = if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|e| format!("Failed to resolve current directory: {e}"))?
-            .join(p)
-    };
-    Ok(abs)
+    let full = get_full_path_name(raw)?;
+    Ok(PathBuf::from(full))
 }
 
 fn build_low_integrity_sacl_buf() -> Result<Vec<u8>, String> {
@@ -239,35 +380,103 @@ fn grant_sid_on_directory(
     Ok(())
 }
 
-fn apply_low_sandbox_permissions(root: &Path) -> Result<(), String> {
-    let mut auth_sid = [0u8; 68];
-    let mut sid_size = auth_sid.len() as u32;
-    // SAFETY: `auth_sid` is 68 bytes (`SECURITY_MAX_SID_SIZE`).
-    let ok = unsafe {
-        CreateWellKnownSid(
-            WinAuthenticatedUserSid,
+fn revoke_sid_on_directory(root: &Path, sid_ptr: *mut c_void) {
+    let wide = to_wide_null(&root.to_string_lossy());
+    // SAFETY: Opening directory handle to revoke only our AppContainer SID's ACE.
+    let raw_dir: HANDLE = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0x0004_0000 | READ_CONTROL | FILE_READ_ATTRIBUTES, // WRITE_DAC
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
             ptr::null_mut(),
-            auth_sid.as_mut_ptr().cast(),
-            &mut sid_size,
         )
     };
-    if ok == 0 {
-        return Err(last_error("CreateWellKnownSid(WinAuthenticatedUserSid)"));
+    let Some(dir) = OwnedHandle::from_raw(raw_dir) else {
+        return;
+    };
+
+    let mut orig_dacl: *mut ACL = ptr::null_mut();
+    let mut orig_sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    // SAFETY: `orig_dacl` and `orig_sd` are valid out-parameters.
+    let err = unsafe {
+        GetSecurityInfo(
+            dir.as_raw(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut orig_dacl,
+            ptr::null_mut(),
+            &mut orig_sd,
+        )
+    };
+    if err != ERROR_SUCCESS || orig_dacl.is_null() {
+        if !orig_sd.is_null() {
+            // SAFETY: Allocated by `GetSecurityInfo`.
+            unsafe {
+                LocalFree(orig_sd);
+            }
+        }
+        return;
     }
 
+    let entry = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: 0,
+        grfAccessMode: REVOKE_ACCESS,
+        grfInheritance: 0,
+        Trustee: windows_sys::Win32::Security::Authorization::TRUSTEE_W {
+            pMultipleTrustee: ptr::null_mut(),
+            MultipleTrusteeOperation: 0,
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: TRUSTEE_IS_UNKNOWN,
+            ptstrName: sid_ptr.cast(),
+        },
+    };
+    let mut new_dacl: *mut ACL = ptr::null_mut();
+    // SAFETY: Removing ACEs matching `sid_ptr` from `orig_dacl`.
+    let merge_err = unsafe { SetEntriesInAclW(1, &entry, orig_dacl, &mut new_dacl) };
+    if merge_err == ERROR_SUCCESS && !new_dacl.is_null() {
+        // SAFETY: Writing updated DACL back to directory handle.
+        let _ = unsafe {
+            SetSecurityInfo(
+                dir.as_raw(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                new_dacl,
+                ptr::null_mut(),
+            )
+        };
+    }
+    // SAFETY: Releasing `LocalAlloc` buffers returned by Win32 security APIs.
+    unsafe {
+        if !new_dacl.is_null() {
+            LocalFree(new_dacl.cast());
+        }
+        LocalFree(orig_sd);
+    }
+}
+
+fn apply_low_sandbox_permissions(root: &Path) -> Result<(), String> {
+    // Grant inheritable access only to the current user's SID (not all Authenticated Users).
+    let mut user_sid = get_current_user_sid()?;
     grant_sid_on_directory(
         root,
-        auth_sid.as_mut_ptr().cast(),
-        TRUSTEE_IS_WELL_KNOWN_GROUP,
+        user_sid.as_mut_ptr().cast(),
+        TRUSTEE_IS_USER,
         FILE_ALL_ACCESS,
         true,
     )
 }
 
 /// Ensures `path` and its `AppData\Local\Temp` + `AppData\Roaming` directories
-/// exist. When `apply_low_label` is true, also grants `Authenticated Users`
-/// inheritable access and labels the root directory `Low` (`NO_WRITE_UP`)
-/// matching `TinyBox.cpp`, refusing drive/system roots.
+/// exist. When `apply_low_label` is true, grants only the current user SID
+/// inheritable access and labels the root directory `Low` (`NO_WRITE_UP`),
+/// refusing drive roots, system subtrees, and user profile roots.
 pub fn prepare_profile_dirs(raw_path: &str, apply_low_label: bool) -> Result<String, String> {
     let abs = resolve_absolute_dir(raw_path)?;
     if apply_low_label && is_protected_system_path(&abs) {
@@ -313,6 +522,8 @@ pub struct AppContainerProfile {
     pub folder_path: String,
     pub _internet_sid: Option<Vec<u8>>,
     pub cleanup_on_drop: bool,
+    pub created_new: bool,
+    granted_dirs: Vec<PathBuf>,
 }
 
 impl AppContainerProfile {
@@ -324,6 +535,7 @@ impl AppContainerProfile {
         let wide_name = to_wide_null(name);
         let wide_desc = to_wide_null("BareSudo AppContainer sandbox");
         let mut sid: *mut c_void = ptr::null_mut();
+        let mut created_new = false;
 
         // SAFETY: Creating (or locating existing) AppContainer profile.
         let hr = unsafe {
@@ -348,6 +560,8 @@ impl AppContainerProfile {
             }
         } else if hr < 0 || sid.is_null() {
             return Err(win32_error("CreateAppContainerProfile", hr as u32));
+        } else {
+            created_new = true;
         }
 
         let sid_string = sid_to_string(sid).unwrap_or_default();
@@ -386,10 +600,12 @@ impl AppContainerProfile {
             folder_path,
             _internet_sid: internet_sid,
             cleanup_on_drop,
+            created_new,
+            granted_dirs: Vec::new(),
         })
     }
 
-    pub fn grant_read_dir(&self, raw_path: &str) -> Result<String, String> {
+    pub fn grant_read_dir(&mut self, raw_path: &str) -> Result<String, String> {
         let abs = resolve_absolute_dir(raw_path)?;
         if is_protected_system_path(&abs) {
             return Err(format!(
@@ -407,10 +623,11 @@ impl AppContainerProfile {
             FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
             false,
         )?;
+        self.granted_dirs.push(abs.clone());
         Ok(abs.to_string_lossy().into_owned())
     }
 
-    pub fn grant_full_dir(&self, raw_path: &str) -> Result<(), String> {
+    pub fn grant_full_dir(&mut self, raw_path: &str) -> Result<(), String> {
         let abs = resolve_absolute_dir(raw_path)?;
         if is_protected_system_path(&abs) {
             return Err(format!(
@@ -418,23 +635,30 @@ impl AppContainerProfile {
                 abs.display()
             ));
         }
-        grant_sid_on_directory(&abs, self.sid, TRUSTEE_IS_UNKNOWN, FILE_ALL_ACCESS, false)
+        grant_sid_on_directory(&abs, self.sid, TRUSTEE_IS_UNKNOWN, FILE_ALL_ACCESS, false)?;
+        self.granted_dirs.push(abs);
+        Ok(())
     }
 }
 
 impl Drop for AppContainerProfile {
     fn drop(&mut self) {
+        if self.cleanup_on_drop && self.created_new {
+            if !self.sid.is_null() {
+                for dir in &self.granted_dirs {
+                    revoke_sid_on_directory(dir, self.sid);
+                }
+            }
+            let wide_name = to_wide_null(&self.name);
+            // SAFETY: Best-effort cleanup of a profile created during this run.
+            unsafe {
+                DeleteAppContainerProfile(wide_name.as_ptr());
+            }
+        }
         if !self.sid.is_null() {
             // SAFETY: `sid` was returned by `CreateAppContainerProfile` / `DeriveAppContainerSidFromAppContainerName`.
             unsafe {
                 FreeSid(self.sid);
-            }
-        }
-        if self.cleanup_on_drop {
-            let wide_name = to_wide_null(&self.name);
-            // SAFETY: Best-effort cleanup of disposable AppContainer profile on exit.
-            unsafe {
-                DeleteAppContainerProfile(wide_name.as_ptr());
             }
         }
     }
@@ -479,12 +703,56 @@ mod tests {
     use super::*;
 
     #[test]
-    fn protects_system_and_drive_roots() {
+    fn protects_system_subtrees_prefixes_and_profile_roots() {
         assert!(is_protected_system_path(Path::new(r"C:\")));
         assert!(is_protected_system_path(Path::new(r"C:\Windows")));
+        assert!(is_protected_system_path(Path::new(r"C:/Windows")));
+        assert!(is_protected_system_path(Path::new(r"C:\Windows\.")));
+        assert!(is_protected_system_path(Path::new(r"\\?\C:\Windows")));
+        assert!(is_protected_system_path(Path::new(
+            r"C:\Windows\System32\drivers"
+        )));
         assert!(is_protected_system_path(Path::new(r"C:\Program Files")));
+        assert!(is_protected_system_path(Path::new(
+            r"C:\Program Files\SomeApp"
+        )));
+        assert!(is_protected_system_path(Path::new(
+            r"C:\Program Files (x86)\Tool"
+        )));
+        assert!(is_protected_system_path(Path::new(r"C:\ProgramData\Foo")));
         assert!(is_protected_system_path(Path::new(r"C:\Users")));
+        assert!(is_protected_system_path(Path::new(r"C:\Users\ali")));
         assert!(is_protected_system_path(Path::new(r"\\server\share")));
+        assert!(is_protected_system_path(Path::new(r"\\?\UNC\server\share")));
+
+        if let Ok(up) = std::env::var("USERPROFILE") {
+            assert!(is_protected_system_path(Path::new(&up)));
+            assert!(is_protected_system_path(&Path::new(&up).join("Desktop")));
+            assert!(is_protected_system_path(&Path::new(&up).join("Documents")));
+            assert!(is_protected_system_path(&Path::new(&up).join(".ssh")));
+            assert!(is_protected_system_path(&Path::new(&up).join("AppData")));
+            // Isolated subdirectory under profile IS allowed.
+            assert!(!is_protected_system_path(
+                &Path::new(&up).join("Desktop\\Clean\\mybox")
+            ));
+        }
+
         assert!(!is_protected_system_path(Path::new(r"C:\Sandbox\Box1")));
+    }
+
+    #[test]
+    fn canonical_normalize_strips_extended_prefixes() {
+        assert_eq!(
+            canonical_string_normalize(r"\\?\C:\Windows\"),
+            "c:\\windows"
+        );
+        assert_eq!(
+            canonical_string_normalize(r"\\.\C:/Windows/"),
+            "c:\\windows"
+        );
+        assert_eq!(
+            canonical_string_normalize(r"\\?\UNC\server\share\"),
+            "\\\\server\\share"
+        );
     }
 }
