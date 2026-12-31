@@ -72,17 +72,9 @@ fn is_protected_normalized(norm: &str, extra_env_roots: &[String]) -> bool {
     if norm.is_empty() || norm == "\\" || (bytes.len() == 2 && bytes[1] == b':') {
         return true;
     }
-    // UNC server/share roots (`\\server` or `\\server\share`) and
-    // administrative drive shares (`\\host\C$`, `\\host\C$\...`).
-    if let Some(after) = norm.strip_prefix("\\\\") {
-        let parts: Vec<&str> = after.split('\\').filter(|p| !p.is_empty()).collect();
-        if parts.len() <= 2 {
-            return true;
-        }
-        let share = parts[1].as_bytes();
-        if share.len() == 2 && share[0].is_ascii_alphabetic() && share[1] == b'$' {
-            return true;
-        }
+    // Block all UNC paths (`\\server\share\...`, including normalized `\\?\UNC\...`).
+    if norm.starts_with("\\\\") {
+        return true;
     }
 
     // Block entire subtrees of system roots.
@@ -134,6 +126,16 @@ fn is_protected_profile_dir(norm: &str, user_profile: Option<&str>) -> bool {
     if norm == up_norm {
         return true;
     }
+    // Block `%USERPROFILE%\AppData` as a subtree; only strict subdirectories
+    // under `%USERPROFILE%\AppData\Local\Temp` remain allowed.
+    let appdata_norm = format!("{up_norm}\\appdata");
+    let temp_norm = format!("{up_norm}\\appdata\\local\\temp");
+    if is_same_or_descendant(norm, &appdata_norm) {
+        let is_temp_subdir = norm.len() > temp_norm.len()
+            && norm.starts_with(&temp_norm)
+            && norm.as_bytes()[temp_norm.len()] == b'\\';
+        return !is_temp_subdir;
+    }
     let sensitive_children = [
         "desktop",
         "documents",
@@ -141,10 +143,6 @@ fn is_protected_profile_dir(norm: &str, user_profile: Option<&str>) -> bool {
         "pictures",
         "videos",
         "music",
-        "appdata",
-        "appdata\\local",
-        "appdata\\roaming",
-        "appdata\\local\\temp",
     ];
     if sensitive_children
         .iter()
@@ -152,12 +150,7 @@ fn is_protected_profile_dir(norm: &str, user_profile: Option<&str>) -> bool {
     {
         return true;
     }
-    let sensitive_subtrees = [
-        ".ssh",
-        ".gnupg",
-        ".aws",
-        "appdata\\roaming\\microsoft\\windows\\start menu\\programs\\startup",
-    ];
+    let sensitive_subtrees = [".ssh", ".gnupg", ".aws"];
     sensitive_subtrees
         .iter()
         .any(|sub| is_same_or_descendant(norm, &format!("{up_norm}\\{sub}")))
@@ -212,6 +205,27 @@ fn collect_system_subtree_roots() -> Vec<String> {
     roots
 }
 
+/// Canonicalizes `path` if it exists; otherwise canonicalizes its nearest
+/// existing ancestor and re-appends the missing trailing components.
+/// This catches symlinks/junctions even for not-yet-created subdirectories.
+fn canonicalize_with_ancestors(path: &Path) -> Option<PathBuf> {
+    let mut missing = Vec::new();
+    for ancestor in path.ancestors() {
+        if let Ok(mut canon) = fs::canonicalize(ancestor) {
+            for part in missing.into_iter().rev() {
+                canon.push(part);
+            }
+            return Some(canon);
+        }
+        if let Some(name) = ancestor.file_name() {
+            missing.push(name.to_os_string());
+        } else {
+            break;
+        }
+    }
+    None
+}
+
 fn is_protected_system_path(path: &Path) -> bool {
     // 1) Resolve `.` / `..` / `/` / relative paths via Win32 `GetFullPathNameW`.
     let raw = path.to_string_lossy();
@@ -245,8 +259,9 @@ fn is_protected_system_path(path: &Path) -> bool {
         return true;
     }
 
-    // 2) If the path exists, also canonicalize to catch symlinks/junctions.
-    if let Ok(canon) = fs::canonicalize(&full) {
+    // 2) Canonicalize the target path or its nearest existing ancestor so
+    // symlinks/junctions are caught even when the leaf directory does not exist yet.
+    if let Some(canon) = canonicalize_with_ancestors(Path::new(&full)) {
         let norm_canon = canonical_string_normalize(&canon.to_string_lossy());
         if check_one(&norm_canon) {
             return true;
@@ -774,16 +789,22 @@ mod tests {
         assert!(is_protected_system_path(Path::new(r"\\server\share")));
         assert!(is_protected_system_path(Path::new(r"\\?\UNC\server\share")));
         assert!(is_protected_system_path(Path::new(
+            r"\\server\share\sandbox"
+        )));
+        assert!(is_protected_system_path(Path::new(
             r"\\localhost\C$\Windows"
+        )));
+        assert!(is_protected_system_path(Path::new(
+            r"\\localhost\ADMIN$\System32"
+        )));
+        assert!(is_protected_system_path(Path::new(
+            r"\\localhost\Users\ali"
         )));
         assert!(is_protected_system_path(Path::new(
             r"\\127.0.0.1\C$\Users\ali"
         )));
         assert!(is_protected_system_path(Path::new(
             r"\\?\UNC\localhost\C$\Windows"
-        )));
-        assert!(!is_protected_system_path(Path::new(
-            r"\\server\share\sandbox"
         )));
 
         if let Ok(host) = std::env::var("COMPUTERNAME")
@@ -804,6 +825,20 @@ mod tests {
             assert!(is_protected_system_path(&up_path.join(r".gnupg\keys")));
             assert!(is_protected_system_path(&up_path.join(r".aws\cli")));
             assert!(is_protected_system_path(&up_path.join("AppData")));
+            assert!(is_protected_system_path(&up_path.join(r"AppData\Local")));
+            assert!(is_protected_system_path(&up_path.join(r"AppData\Roaming")));
+            assert!(is_protected_system_path(
+                &up_path.join(r"AppData\Roaming\Microsoft")
+            ));
+            assert!(is_protected_system_path(
+                &up_path.join(r"AppData\Local\Microsoft")
+            ));
+            assert!(is_protected_system_path(
+                &up_path.join(r"AppData\Local\Temp")
+            ));
+            assert!(is_protected_system_path(
+                &up_path.join(r"AppData\Local\Temp2\box")
+            ));
             assert!(is_protected_system_path(&up_path.join(
                 r"AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
             )));
@@ -863,6 +898,43 @@ mod tests {
         assert!(!is_protected_onedrive_dir(
             &canonical_string_normalize(r"C:\Users\ali\OneDrive\Sandbox\mybox"),
             &roots
+        ));
+    }
+
+    #[test]
+    fn canonicalize_with_ancestors_resolves_missing_tail_and_junction() {
+        let missing_sub = std::env::temp_dir()
+            .join(format!("bs_anc_test_{}", std::process::id()))
+            .join("nested_missing");
+        let resolved =
+            canonicalize_with_ancestors(&missing_sub).expect("temp dir ancestor should resolve");
+        let resolved_norm = canonical_string_normalize(&resolved.to_string_lossy());
+        assert!(resolved_norm.ends_with("\\nested_missing"));
+
+        let base = std::env::temp_dir().join(format!("bs_junc_unit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("create temp test dir");
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let junc = self.0.join("win_junc");
+                let _ = fs::remove_dir(&junc);
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(base.clone());
+
+        let junc = base.join("win_junc");
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let status = std::process::Command::new("cmd.exe")
+            .args(["/c", "mklink", "/J", &junc.to_string_lossy(), &sys_root])
+            .status()
+            .expect("invoke mklink");
+        assert!(status.success(), "mklink /J failed");
+
+        assert!(is_protected_system_path(&junc.join("nonexistent_sub")));
+        assert!(is_protected_system_path(
+            &junc.join(r"nonexistent_sub\deeper")
         ));
     }
 
