@@ -2,7 +2,9 @@ use std::ffi::c_void;
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::Security::{
+    SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
@@ -17,9 +19,10 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::SystemServices::MAXIMUM_ALLOWED;
 use windows_sys::Win32::System::Threading::{
-    CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
-    PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, STARTUPINFOEXW, STARTUPINFOW,
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, CreateProcessW,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
+    InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, STARTUPINFOEXW, STARTUPINFOW,
     UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{
@@ -28,12 +31,15 @@ use windows_sys::Win32::UI::Shell::{
 
 use crate::cli::{RunOptions, build_stage1_args};
 use crate::env::EnvMap;
-use crate::sandbox::prepare_profile_dirs;
+use crate::sandbox::{AppContainerProfile, prepare_profile_dirs};
 use crate::token::{acquire_target_token, open_current_process_token};
 use crate::win32::{
     OwnedEnvBlock, OwnedHandle, get_current_dir_string, get_module_path,
     is_current_process_elevated, last_error, to_wide_null,
 };
+
+// `SE_GROUP_ENABLED` = 0x0000_0004
+const SE_GROUP_ENABLED_U32: u32 = 4;
 
 fn rebind_console_std_handles() {
     let sa = SECURITY_ATTRIBUTES {
@@ -197,45 +203,67 @@ fn create_kill_on_close_job() -> Result<OwnedHandle, String> {
 struct OwnedAttrList(Vec<u8>);
 
 impl OwnedAttrList {
-    fn with_job(job: HANDLE) -> Result<Self, String> {
+    fn new(count: u32) -> Result<Self, String> {
         let mut size = 0usize;
         // SAFETY: First call queries required attribute list buffer size.
         unsafe {
-            InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut size);
+            InitializeProcThreadAttributeList(ptr::null_mut(), count, 0, &mut size);
         }
         if size == 0 {
             return Err(last_error("InitializeProcThreadAttributeList(size)"));
         }
         let mut buf = vec![0u8; size];
         // SAFETY: `buf` holds at least `size` bytes.
-        let ok =
-            unsafe { InitializeProcThreadAttributeList(buf.as_mut_ptr().cast(), 1, 0, &mut size) };
+        let ok = unsafe {
+            InitializeProcThreadAttributeList(buf.as_mut_ptr().cast(), count, 0, &mut size)
+        };
         if ok == 0 {
             return Err(last_error("InitializeProcThreadAttributeList"));
         }
+        Ok(Self(buf))
+    }
 
-        let mut job_handle = job;
-        // SAFETY: `job_handle` is a valid Job Object handle stored in a pointer-sized slot.
+    fn set_job(&mut self, job_handle: &mut HANDLE) -> Result<(), String> {
+        // SAFETY: `job_handle` lives until `CreateProcess*` returns.
         let ok = unsafe {
             UpdateProcThreadAttribute(
-                buf.as_mut_ptr().cast(),
+                self.0.as_mut_ptr().cast(),
                 0,
                 PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
-                (&mut job_handle as *mut HANDLE).cast(),
+                (job_handle as *mut HANDLE).cast(),
                 std::mem::size_of::<HANDLE>(),
                 ptr::null_mut(),
                 ptr::null(),
             )
         };
         if ok == 0 {
-            // SAFETY: Clean up initialized attribute list on error.
-            unsafe {
-                DeleteProcThreadAttributeList(buf.as_mut_ptr().cast());
-            }
             return Err(last_error("UpdateProcThreadAttribute(JOB_LIST)"));
         }
+        Ok(())
+    }
 
-        Ok(Self(buf))
+    fn set_security_capabilities(
+        &mut self,
+        caps: &mut SECURITY_CAPABILITIES,
+    ) -> Result<(), String> {
+        // SAFETY: `caps` and its referenced SIDs live until `CreateProcessW` returns.
+        let ok = unsafe {
+            UpdateProcThreadAttribute(
+                self.0.as_mut_ptr().cast(),
+                0,
+                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
+                (caps as *mut SECURITY_CAPABILITIES).cast(),
+                std::mem::size_of::<SECURITY_CAPABILITIES>(),
+                ptr::null_mut(),
+                ptr::null(),
+            )
+        };
+        if ok == 0 {
+            return Err(last_error(
+                "UpdateProcThreadAttribute(SECURITY_CAPABILITIES)",
+            ));
+        }
+        Ok(())
     }
 
     fn as_mut_ptr(&mut self) -> *mut c_void {
@@ -254,8 +282,150 @@ impl Drop for OwnedAttrList {
     }
 }
 
+fn run_app_container(opts: &RunOptions, ac_name: &str) -> Result<i32, String> {
+    let ac = AppContainerProfile::create_or_open(ac_name, opts.allow_net, opts.cleanup_ac)?;
+
+    let profile_dir = if let Some(prof) = &opts.profile {
+        let dir = prepare_profile_dirs(prof, false)?;
+        ac.grant_full_dir(&dir)?;
+        dir
+    } else if !ac.folder_path.is_empty() {
+        let temp = format!("{}\\Temp", ac.folder_path);
+        let _ = std::fs::create_dir_all(&temp);
+        ac.folder_path.clone()
+    } else {
+        String::new()
+    };
+
+    for share in &opts.share_dirs {
+        let granted = ac.grant_read_dir(share)?;
+        if opts.verbose {
+            eprintln!("[Info] ShareDir (RX): {granted}");
+        }
+    }
+
+    let work_dir = match &opts.work_dir {
+        Some(dir) if !dir.is_empty() => dir.clone(),
+        _ => profile_dir.clone(),
+    };
+
+    if opts.verbose {
+        let net = if opts.allow_net {
+            "internetClient"
+        } else {
+            "blocked"
+        };
+        eprintln!("[Info] Mode: AppContainer");
+        eprintln!("[Info] AppContainer: {} ({})", ac.name, ac.sid_string);
+        eprintln!("[Info] Folder: {}", ac.folder_path);
+        eprintln!("[Info] Network: {net}");
+        eprintln!("[Info] CleanupOnExit: {}", ac.cleanup_ac_label());
+        eprintln!("[Info] Job: kill-on-close");
+        eprintln!("[Info] WorkDir: {work_dir}");
+        eprintln!("[Info] Command: {}", opts.command);
+    }
+
+    let current_token = open_current_process_token(MAXIMUM_ALLOWED)?;
+    let raw_env = create_raw_env_block(&current_token, opts.inherit_env)?;
+    // SAFETY: `raw_env` points to a valid double-NUL-terminated UTF-16 block.
+    let mut env_map = unsafe { EnvMap::from_utf16_block(raw_env.as_ptr().cast()) };
+    if !profile_dir.is_empty() {
+        if opts.profile.is_some() {
+            env_map.apply_profile(&profile_dir);
+        } else {
+            // Windows automatically redirects `LOCALAPPDATA` / `TEMP` / `TMP`
+            // into `Packages\<name>\AC\Temp` for AppContainer processes, so
+            // overriding them to `...\AC` would double the suffix.
+            env_map.set("USERPROFILE", &profile_dir);
+        }
+    }
+    env_map.set("__COMPAT_LAYER", "RunAsInvoker");
+    env_map.apply_overrides(&opts.env_overrides);
+    let custom_env_block = env_map.to_utf16_block();
+
+    let mut caps_vec: Vec<SID_AND_ATTRIBUTES> = Vec::new();
+    if let Some(ref inet_sid) = ac._internet_sid {
+        caps_vec.push(SID_AND_ATTRIBUTES {
+            Sid: inet_sid.as_ptr() as *mut c_void,
+            Attributes: SE_GROUP_ENABLED_U32,
+        });
+    }
+
+    let mut sec_caps = SECURITY_CAPABILITIES {
+        AppContainerSid: ac.sid,
+        Capabilities: if caps_vec.is_empty() {
+            ptr::null_mut()
+        } else {
+            caps_vec.as_mut_ptr()
+        },
+        CapabilityCount: caps_vec.len() as u32,
+        Reserved: 0,
+    };
+
+    let job = create_kill_on_close_job()?;
+    let mut job_handle = job.as_raw();
+    let mut attrs = OwnedAttrList::new(2)?;
+    attrs.set_security_capabilities(&mut sec_caps)?;
+    attrs.set_job(&mut job_handle)?;
+
+    // SAFETY: `STARTUPINFOEXW` and `PROCESS_INFORMATION` are valid when zero-initialized.
+    let mut startup_ex: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+    startup_ex.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+    startup_ex.lpAttributeList = attrs.as_mut_ptr();
+    // SAFETY: `PROCESS_INFORMATION` is a plain Win32 C out-struct.
+    let mut proc_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+
+    let mut cmd_wide = to_wide_null(&opts.command);
+    let cwd_wide = if work_dir.is_empty() {
+        None
+    } else {
+        Some(to_wide_null(&work_dir))
+    };
+
+    // SAFETY: `cmd_wide` is mutable NUL-terminated; `custom_env_block` is sorted double-NUL UTF-16;
+    // `startup_ex` references live `sec_caps`, `caps_vec`, `ac.sid`, and `job_handle`.
+    let ok = unsafe {
+        CreateProcessW(
+            ptr::null(),
+            cmd_wide.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+            1,
+            CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+            custom_env_block.as_ptr().cast(),
+            cwd_wide.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+            &startup_ex.StartupInfo,
+            &mut proc_info,
+        )
+    };
+    if ok == 0 {
+        return Err(last_error("CreateProcessW(AppContainer)"));
+    }
+
+    ignore_ctrl_c();
+
+    let _thread = OwnedHandle::from_raw(proc_info.hThread);
+    let process = OwnedHandle::from_raw(proc_info.hProcess)
+        .ok_or_else(|| "CreateProcessW returned null process handle".to_string())?;
+    wait_and_exit_code(&process)
+}
+
+trait AcLabel {
+    fn cleanup_ac_label(&self) -> bool;
+}
+
+impl AcLabel for AppContainerProfile {
+    fn cleanup_ac_label(&self) -> bool {
+        self.cleanup_on_drop
+    }
+}
+
 fn run_stage1(opts: &RunOptions, work_dir: &str) -> Result<i32, String> {
     ensure_console_attached(opts.attach_parent, opts.verbose);
+
+    if let Some(ac_name) = &opts.app_container {
+        return run_app_container(opts, ac_name);
+    }
 
     let profile_dir = if let Some(sb) = &opts.sandbox {
         Some(prepare_profile_dirs(sb, true)?)
@@ -332,16 +502,19 @@ fn run_stage1(opts: &RunOptions, work_dir: &str) -> Result<i32, String> {
     };
 
     let mut creation_flags = CREATE_UNICODE_ENVIRONMENT;
-    // Keep job object alive until child exits.
     let _job = if opts.kill_on_close {
         Some(create_kill_on_close_job()?)
     } else {
         None
     };
 
+    let mut job_handle_storage: HANDLE;
     let mut attr_list = if let Some(job) = &_job {
         creation_flags |= EXTENDED_STARTUPINFO_PRESENT;
-        Some(OwnedAttrList::with_job(job.as_raw())?)
+        job_handle_storage = job.as_raw();
+        let mut list = OwnedAttrList::new(1)?;
+        list.set_job(&mut job_handle_storage)?;
+        Some(list)
     } else {
         None
     };

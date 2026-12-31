@@ -1,34 +1,44 @@
+use std::ffi::c_void;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HANDLE, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
-    EXPLICIT_ACCESS_W, GRANT_ACCESS, GetSecurityInfo, SE_FILE_OBJECT, SetEntriesInAclW,
-    SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP,
+    ConvertSidToStringSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetSecurityInfo, SE_FILE_OBJECT,
+    SetEntriesInAclW, SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN,
+    TRUSTEE_IS_WELL_KNOWN_GROUP,
+};
+use windows_sys::Win32::Security::Isolation::{
+    CreateAppContainerProfile, DeleteAppContainerProfile,
+    DeriveAppContainerSidFromAppContainerName, GetAppContainerFolderPath,
 };
 use windows_sys::Win32::Security::{
     ACL, ACL_REVISION, AddMandatoryAce, CONTAINER_INHERIT_ACE, CreateWellKnownSid,
-    DACL_SECURITY_INFORMATION, InitializeAcl, LABEL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE,
-    PSECURITY_DESCRIPTOR, SUB_CONTAINERS_AND_OBJECTS_INHERIT, SYSTEM_MANDATORY_LABEL_ACE,
-    WinAuthenticatedUserSid, WinLowLabelSid,
+    DACL_SECURITY_INFORMATION, FreeSid, InitializeAcl, LABEL_SECURITY_INFORMATION,
+    OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    SYSTEM_MANDATORY_LABEL_ACE, WinAuthenticatedUserSid, WinCapabilityInternetClientSid,
+    WinLowLabelSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ALL_ACCESS, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL,
+    CreateFileW, FILE_ALL_ACCESS, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_EXECUTE,
+    FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    OPEN_EXISTING, READ_CONTROL,
 };
+use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::SystemServices::SYSTEM_MANDATORY_LABEL_NO_WRITE_UP;
 
-use crate::win32::{OwnedHandle, last_error, to_wide_null, win32_error};
+use crate::win32::{OwnedHandle, last_error, to_wide_null, wide_ptr_to_string, win32_error};
+
+// `HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)` = 0x800700B7
+const HRESULT_ALREADY_EXISTS: i32 = 0x8007_00B7_u32 as i32;
 
 fn is_protected_system_path(path: &Path) -> bool {
     let norm = path.to_string_lossy().trim_end_matches('\\').to_lowercase();
     let bytes = norm.as_bytes();
-    // Drive root like `c:` or empty or `\`
     if norm.is_empty() || norm == "\\" || (bytes.len() == 2 && bytes[1] == b':') {
         return true;
     }
-    // Check common system roots that must never receive a Low mandatory label.
     let protected_exact = [
         "c:\\windows",
         "c:\\windows\\system32",
@@ -40,7 +50,6 @@ fn is_protected_system_path(path: &Path) -> bool {
     if protected_exact.contains(&norm.as_str()) {
         return true;
     }
-    // UNC share root `\\server\share`
     if let Some(after) = norm.strip_prefix("\\\\") {
         let parts: Vec<&str> = after.split('\\').filter(|p| !p.is_empty()).collect();
         if parts.len() <= 2 {
@@ -50,7 +59,7 @@ fn is_protected_system_path(path: &Path) -> bool {
     false
 }
 
-fn resolve_absolute_dir(raw: &str) -> Result<PathBuf, String> {
+pub fn resolve_absolute_dir(raw: &str) -> Result<PathBuf, String> {
     let p = Path::new(raw);
     let abs = if p.is_absolute() {
         p.to_path_buf()
@@ -106,23 +115,26 @@ fn build_low_integrity_sacl_buf() -> Result<Vec<u8>, String> {
     Ok(acl_buf)
 }
 
-fn apply_low_sandbox_permissions(root: &Path) -> Result<(), String> {
-    let info = DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
-    let access = 0x0004_0000 | 0x0100_0000 | READ_CONTROL | FILE_READ_ATTRIBUTES; // WRITE_DAC | ACCESS_SYSTEM_SECURITY
+fn grant_sid_on_directory(
+    root: &Path,
+    sid_ptr: *mut c_void,
+    trustee_type: i32,
+    access_mask: u32,
+    apply_low_label: bool,
+) -> Result<(), String> {
+    let mut info = DACL_SECURITY_INFORMATION;
+    let mut open_access = 0x0004_0000 | READ_CONTROL | FILE_READ_ATTRIBUTES; // WRITE_DAC
+    if apply_low_label {
+        info |= LABEL_SECURITY_INFORMATION;
+        open_access |= 0x0008_0000; // WRITE_OWNER for label update
+    }
     let wide = to_wide_null(&root.to_string_lossy());
 
-    // Try opening with WRITE_DAC | WRITE_OWNER? Standard user can set Low label on own folder
-    // with `WRITE_DAC | READ_CONTROL | FILE_READ_ATTRIBUTES` (`ACCESS_SYSTEM_SECURITY` isn't
-    // needed for `LABEL_SECURITY_INFORMATION` — `LABEL_SECURITY_INFORMATION` uses `WRITE_OWNER`).
-    let _ = access;
-    // `WRITE_DAC` (0x40000) | `WRITE_OWNER` (0x80000) | `READ_CONTROL` | `FILE_READ_ATTRIBUTES`
-    let label_access = 0x0004_0000 | 0x0008_0000 | READ_CONTROL | FILE_READ_ATTRIBUTES;
-
-    // SAFETY: Opening directory handle to update DACL and Low mandatory label.
+    // SAFETY: Opening directory handle to merge DACL entry (and optional Low label).
     let raw_dir: HANDLE = unsafe {
         CreateFileW(
             wide.as_ptr(),
-            label_access,
+            open_access,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             ptr::null(),
             OPEN_EXISTING,
@@ -154,35 +166,16 @@ fn apply_low_sandbox_permissions(root: &Path) -> Result<(), String> {
 
     let mut new_dacl: *mut ACL = ptr::null_mut();
     if !orig_dacl.is_null() {
-        let mut auth_sid = [0u8; 68];
-        let mut sid_size = auth_sid.len() as u32;
-        // SAFETY: `auth_sid` is 68 bytes (`SECURITY_MAX_SID_SIZE`).
-        let ok = unsafe {
-            CreateWellKnownSid(
-                WinAuthenticatedUserSid,
-                ptr::null_mut(),
-                auth_sid.as_mut_ptr().cast(),
-                &mut sid_size,
-            )
-        };
-        if ok == 0 {
-            // SAFETY: `orig_sd` was allocated by `GetSecurityInfo`.
-            unsafe {
-                LocalFree(orig_sd);
-            }
-            return Err(last_error("CreateWellKnownSid(WinAuthenticatedUserSid)"));
-        }
-
         let entry = EXPLICIT_ACCESS_W {
-            grfAccessPermissions: FILE_ALL_ACCESS,
+            grfAccessPermissions: access_mask,
             grfAccessMode: GRANT_ACCESS,
             grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
             Trustee: windows_sys::Win32::Security::Authorization::TRUSTEE_W {
                 pMultipleTrustee: ptr::null_mut(),
                 MultipleTrusteeOperation: 0,
                 TrusteeForm: TRUSTEE_IS_SID,
-                TrusteeType: TRUSTEE_IS_WELL_KNOWN_GROUP,
-                ptstrName: auth_sid.as_mut_ptr().cast(),
+                TrusteeType: trustee_type,
+                ptstrName: sid_ptr.cast(),
             },
         };
 
@@ -197,21 +190,29 @@ fn apply_low_sandbox_permissions(root: &Path) -> Result<(), String> {
         }
     }
 
-    let mut sacl_buf = match build_low_integrity_sacl_buf() {
-        Ok(b) => b,
-        Err(e) => {
-            // SAFETY: Cleaning up `LocalAlloc` buffers from `SetEntriesInAclW` and `GetSecurityInfo`.
-            unsafe {
-                if !new_dacl.is_null() {
-                    LocalFree(new_dacl.cast());
+    let mut sacl_buf = if apply_low_label {
+        match build_low_integrity_sacl_buf() {
+            Ok(b) => Some(b),
+            Err(e) => {
+                // SAFETY: Cleaning up `LocalAlloc` buffers on error.
+                unsafe {
+                    if !new_dacl.is_null() {
+                        LocalFree(new_dacl.cast());
+                    }
+                    LocalFree(orig_sd);
                 }
-                LocalFree(orig_sd);
+                return Err(e);
             }
-            return Err(e);
         }
+    } else {
+        None
     };
 
-    // SAFETY: Applying merged DACL (or preserving null DACL) and Low mandatory label.
+    let sacl_ptr = sacl_buf
+        .as_mut()
+        .map_or(ptr::null_mut(), |b| b.as_mut_ptr().cast());
+
+    // SAFETY: Applying merged DACL (and optional Low label) without changing ownership.
     let set_err = unsafe {
         SetSecurityInfo(
             dir.as_raw(),
@@ -220,7 +221,7 @@ fn apply_low_sandbox_permissions(root: &Path) -> Result<(), String> {
             ptr::null_mut(),
             ptr::null_mut(),
             new_dacl,
-            sacl_buf.as_mut_ptr().cast(),
+            sacl_ptr,
         )
     };
 
@@ -236,6 +237,31 @@ fn apply_low_sandbox_permissions(root: &Path) -> Result<(), String> {
         return Err(win32_error("SetSecurityInfo", set_err));
     }
     Ok(())
+}
+
+fn apply_low_sandbox_permissions(root: &Path) -> Result<(), String> {
+    let mut auth_sid = [0u8; 68];
+    let mut sid_size = auth_sid.len() as u32;
+    // SAFETY: `auth_sid` is 68 bytes (`SECURITY_MAX_SID_SIZE`).
+    let ok = unsafe {
+        CreateWellKnownSid(
+            WinAuthenticatedUserSid,
+            ptr::null_mut(),
+            auth_sid.as_mut_ptr().cast(),
+            &mut sid_size,
+        )
+    };
+    if ok == 0 {
+        return Err(last_error("CreateWellKnownSid(WinAuthenticatedUserSid)"));
+    }
+
+    grant_sid_on_directory(
+        root,
+        auth_sid.as_mut_ptr().cast(),
+        TRUSTEE_IS_WELL_KNOWN_GROUP,
+        FILE_ALL_ACCESS,
+        true,
+    )
 }
 
 /// Ensures `path` and its `AppData\Local\Temp` + `AppData\Roaming` directories
@@ -278,6 +304,174 @@ pub fn prepare_profile_dirs(raw_path: &str, apply_low_label: bool) -> Result<Str
     } else {
         s
     })
+}
+
+pub struct AppContainerProfile {
+    pub name: String,
+    pub sid: *mut c_void,
+    pub sid_string: String,
+    pub folder_path: String,
+    pub _internet_sid: Option<Vec<u8>>,
+    pub cleanup_on_drop: bool,
+}
+
+impl AppContainerProfile {
+    pub fn create_or_open(
+        name: &str,
+        allow_net: bool,
+        cleanup_on_drop: bool,
+    ) -> Result<Self, String> {
+        let wide_name = to_wide_null(name);
+        let wide_desc = to_wide_null("BareSudo AppContainer sandbox");
+        let mut sid: *mut c_void = ptr::null_mut();
+
+        // SAFETY: Creating (or locating existing) AppContainer profile.
+        let hr = unsafe {
+            CreateAppContainerProfile(
+                wide_name.as_ptr(),
+                wide_name.as_ptr(),
+                wide_desc.as_ptr(),
+                ptr::null(),
+                0,
+                &mut sid,
+            )
+        };
+        if hr == HRESULT_ALREADY_EXISTS {
+            // SAFETY: Profile already exists; derive its deterministic SID.
+            let hr2 =
+                unsafe { DeriveAppContainerSidFromAppContainerName(wide_name.as_ptr(), &mut sid) };
+            if hr2 < 0 || sid.is_null() {
+                return Err(win32_error(
+                    "DeriveAppContainerSidFromAppContainerName",
+                    hr2 as u32,
+                ));
+            }
+        } else if hr < 0 || sid.is_null() {
+            return Err(win32_error("CreateAppContainerProfile", hr as u32));
+        }
+
+        let sid_string = sid_to_string(sid).unwrap_or_default();
+        let folder_path = get_app_container_folder(&sid_string).unwrap_or_default();
+
+        let internet_sid = if allow_net {
+            let mut buf = vec![0u8; 68];
+            let mut sz = buf.len() as u32;
+            // SAFETY: `buf` is 68 bytes (`SECURITY_MAX_SID_SIZE`).
+            let ok = unsafe {
+                CreateWellKnownSid(
+                    WinCapabilityInternetClientSid,
+                    ptr::null_mut(),
+                    buf.as_mut_ptr().cast(),
+                    &mut sz,
+                )
+            };
+            if ok == 0 {
+                // SAFETY: Releasing `sid` allocated by AppContainer APIs.
+                unsafe {
+                    FreeSid(sid);
+                }
+                return Err(last_error(
+                    "CreateWellKnownSid(WinCapabilityInternetClientSid)",
+                ));
+            }
+            Some(buf)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            name: name.to_string(),
+            sid,
+            sid_string,
+            folder_path,
+            _internet_sid: internet_sid,
+            cleanup_on_drop,
+        })
+    }
+
+    pub fn grant_read_dir(&self, raw_path: &str) -> Result<String, String> {
+        let abs = resolve_absolute_dir(raw_path)?;
+        if is_protected_system_path(&abs) {
+            return Err(format!(
+                "Refusing to modify ACL on protected path: {}",
+                abs.display()
+            ));
+        }
+        if !abs.exists() {
+            return Err(format!("ShareDir does not exist: {}", abs.display()));
+        }
+        grant_sid_on_directory(
+            &abs,
+            self.sid,
+            TRUSTEE_IS_UNKNOWN,
+            FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+            false,
+        )?;
+        Ok(abs.to_string_lossy().into_owned())
+    }
+
+    pub fn grant_full_dir(&self, raw_path: &str) -> Result<(), String> {
+        let abs = resolve_absolute_dir(raw_path)?;
+        if is_protected_system_path(&abs) {
+            return Err(format!(
+                "Refusing to modify ACL on protected path: {}",
+                abs.display()
+            ));
+        }
+        grant_sid_on_directory(&abs, self.sid, TRUSTEE_IS_UNKNOWN, FILE_ALL_ACCESS, false)
+    }
+}
+
+impl Drop for AppContainerProfile {
+    fn drop(&mut self) {
+        if !self.sid.is_null() {
+            // SAFETY: `sid` was returned by `CreateAppContainerProfile` / `DeriveAppContainerSidFromAppContainerName`.
+            unsafe {
+                FreeSid(self.sid);
+            }
+        }
+        if self.cleanup_on_drop {
+            let wide_name = to_wide_null(&self.name);
+            // SAFETY: Best-effort cleanup of disposable AppContainer profile on exit.
+            unsafe {
+                DeleteAppContainerProfile(wide_name.as_ptr());
+            }
+        }
+    }
+}
+
+fn sid_to_string(sid: *mut c_void) -> Option<String> {
+    let mut ptr_str: *mut u16 = ptr::null_mut();
+    // SAFETY: `sid` is valid; `ConvertSidToStringSidW` allocates `ptr_str` with `LocalAlloc`.
+    let ok = unsafe { ConvertSidToStringSidW(sid, &mut ptr_str) };
+    if ok == 0 || ptr_str.is_null() {
+        return None;
+    }
+    let s = wide_ptr_to_string(ptr_str);
+    // SAFETY: Freeing `LocalAlloc` string returned by `ConvertSidToStringSidW`.
+    unsafe {
+        LocalFree(ptr_str.cast());
+    }
+    Some(s)
+}
+
+fn get_app_container_folder(sid_string: &str) -> Option<String> {
+    if sid_string.is_empty() {
+        return None;
+    }
+    let wide_sid = to_wide_null(sid_string);
+    let mut path_ptr: *mut u16 = ptr::null_mut();
+    // SAFETY: `GetAppContainerFolderPath` allocates `path_ptr` with `CoTaskMemAlloc`.
+    let hr = unsafe { GetAppContainerFolderPath(wide_sid.as_ptr(), &mut path_ptr) };
+    if hr < 0 || path_ptr.is_null() {
+        return None;
+    }
+    let path = wide_ptr_to_string(path_ptr);
+    // SAFETY: Freeing `CoTaskMemAlloc` string returned by `GetAppContainerFolderPath`.
+    unsafe {
+        CoTaskMemFree(path_ptr.cast());
+    }
+    Some(path)
 }
 
 #[cfg(test)]

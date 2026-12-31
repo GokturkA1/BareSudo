@@ -1,8 +1,8 @@
 [package]
 name = "baresudo"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
-description = "Minimal Windows launcher written in Rust with clean env, multi-token elevation, integrity control, and sandboxed profiles (fork/rewrite of MinSudo/TinyBox)"
+description = "Minimal Windows launcher written in Rust with clean env, multi-token elevation, integrity control, and Low/AppContainer sandboxing (fork/rewrite of MinSudo/TinyBox)"
 license = "MIT"
 repository = "https://github.com/GokturkA1/BareSudo"
 
@@ -11,7 +11,9 @@ windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Security_Isolation",
     "Win32_Storage_FileSystem",
+    "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Environment",

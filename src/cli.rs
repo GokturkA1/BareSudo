@@ -56,6 +56,20 @@ Options:
     --Profile=[Path] --KillOnClose, sets __COMPAT_LAYER=RunAsInvoker, and applies
     a Low mandatory label (NO_WRITE_UP) to [Path].
 
+  --AppContainer=[Name], -AC=[Name]
+    Run inside a Windows AppContainer (blocks reading/writing user files and
+    network access by default; implies --Current and --KillOnClose, no UAC).
+
+  --AllowNet, -Net
+    Grant internetClient capability to --AppContainer (offline by default).
+
+  --ShareDir=[Path], -Share=[Path]
+    Grant read/execute access on [Path] to --AppContainer (repeatable; refuses
+    drive and system roots).
+
+  --CleanupAC
+    Delete the AppContainer profile after the child process exits.
+
   --Env=[KEY=VALUE], -E=[KEY=VALUE]
     Override an environment variable (repeatable; empty value removes KEY).
 
@@ -78,16 +92,17 @@ Notes:
   - Use '--' to stop option parsing before a command whose arguments start with '-'.
   - By default, BareSudo builds a fresh environment block for the target token
     (no caller user variables leak). Use --InheritEnv to opt into inheritance.
-  - --Current, --Restricted, --Integrity=Low|Medium|Untrusted, and --Sandbox run
-    without UAC when no elevated token option is explicitly requested.
+  - --Current, --Restricted, --Integrity=Low|Medium|Untrusted, --Sandbox, and
+    --AppContainer run without UAC when no elevated token option is requested.
   - BareSudo runs \"cmd.exe\" if no command is specified.
   - BareSudo propagates the full 32-bit child process exit code.
 
 Examples:
 
   > baresudo --NoLogo --TrustedInstaller --Privileged --WorkDir=C:\\ -- whoami /groups
-  > baresudo --NoLogo --Sandbox=.\\box --KillOnClose -- cmd.exe
-  > baresudo --NoLogo --Current --Integrity=Low --Restricted -- whoami /all";
+  > baresudo --NoLogo --AppContainer=testbox --CleanupAC -- cmd.exe
+  > baresudo --NoLogo --AppContainer=netbox --AllowNet --ShareDir=C:\\Tools -- tool.exe
+  > baresudo --NoLogo --Sandbox=.\\box -- cmd.exe";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenSource {
@@ -169,6 +184,10 @@ pub struct RunOptions {
     pub integrity: Option<IntegrityLevel>,
     pub profile: Option<String>,
     pub sandbox: Option<String>,
+    pub app_container: Option<String>,
+    pub allow_net: bool,
+    pub share_dirs: Vec<String>,
+    pub cleanup_ac: bool,
     pub env_overrides: Vec<(String, String)>,
     pub inherit_env: bool,
     pub kill_on_close: bool,
@@ -180,6 +199,9 @@ impl RunOptions {
     /// Returns true if the requested configuration requires UAC elevation when
     /// invoked from a non-elevated process.
     pub fn needs_elevation(&self) -> bool {
+        if self.app_container.is_some() {
+            return false;
+        }
         if self.privileged {
             return true;
         }
@@ -197,7 +219,7 @@ impl RunOptions {
 pub enum CliAction {
     Version,
     Help { no_logo: bool },
-    Run(RunOptions),
+    Run(Box<RunOptions>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -323,9 +345,17 @@ fn split_name_value(rest: &str) -> (&str, Option<&str>) {
     }
 }
 
+fn is_valid_ac_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
+}
+
 pub fn parse_command_line(cmdline: &str) -> Result<CliAction, CliError> {
     let Some(exe_tok) = next_token(cmdline, 0) else {
-        return Ok(CliAction::Run(RunOptions {
+        return Ok(CliAction::Run(Box::new(RunOptions {
             no_logo: false,
             verbose: false,
             work_dir: None,
@@ -335,12 +365,16 @@ pub fn parse_command_line(cmdline: &str) -> Result<CliAction, CliError> {
             integrity: None,
             profile: None,
             sandbox: None,
+            app_container: None,
+            allow_net: false,
+            share_dirs: Vec::new(),
+            cleanup_ac: false,
             env_overrides: Vec::new(),
             inherit_env: false,
             kill_on_close: false,
             attach_parent: false,
             command: "cmd.exe".to_string(),
-        }));
+        })));
     };
 
     let mut pos = exe_tok.end;
@@ -353,6 +387,10 @@ pub fn parse_command_line(cmdline: &str) -> Result<CliAction, CliError> {
     let mut integrity: Option<IntegrityLevel> = None;
     let mut profile: Option<String> = None;
     let mut sandbox: Option<String> = None;
+    let mut app_container: Option<String> = None;
+    let mut allow_net = false;
+    let mut share_dirs: Vec<String> = Vec::new();
+    let mut cleanup_ac = false;
     let mut env_overrides: Vec<(String, String)> = Vec::new();
     let mut inherit_env = false;
     let mut kill_on_close = false;
@@ -389,6 +427,8 @@ pub fn parse_command_line(cmdline: &str) -> Result<CliAction, CliError> {
             "verbose" | "v" => verbose = true,
             "privileged" | "p" => privileged = true,
             "restricted" | "r" => restricted = true,
+            "allownet" | "net" => allow_net = true,
+            "cleanupac" => cleanup_ac = true,
             "inheritenv" | "ie" => inherit_env = true,
             "killonclose" | "k" => kill_on_close = true,
             "__attachparent" => attach_parent = true,
@@ -417,6 +457,27 @@ pub fn parse_command_line(cmdline: &str) -> Result<CliAction, CliError> {
                     )));
                 };
                 sandbox = Some(normalize_workdir(val));
+            }
+            "appcontainer" | "ac" => {
+                let Some(val) = value.filter(|v| !v.is_empty()) else {
+                    return Err(CliError::usage(format!(
+                        "Option {raw_flag} requires a non-empty profile name."
+                    )));
+                };
+                if !is_valid_ac_name(val) {
+                    return Err(CliError::usage(format!(
+                        "Invalid AppContainer name '{val}'. Use 1-64 ASCII letters, digits, '.', '-', or '_'."
+                    )));
+                }
+                app_container = Some(val.to_string());
+            }
+            "sharedir" | "share" => {
+                let Some(val) = value.filter(|v| !v.is_empty()) else {
+                    return Err(CliError::usage(format!(
+                        "Option {raw_flag} requires a non-empty path."
+                    )));
+                };
+                share_dirs.push(normalize_workdir(val));
             }
             "integrity" | "il" => {
                 let Some(val) = value.filter(|v| !v.is_empty()) else {
@@ -495,13 +556,33 @@ pub fn parse_command_line(cmdline: &str) -> Result<CliAction, CliError> {
         return Ok(CliAction::Help { no_logo });
     }
 
-    if privileged && (restricted || sandbox.is_some()) {
+    if app_container.is_none() && (allow_net || !share_dirs.is_empty() || cleanup_ac) {
+        return Err(CliError::usage(
+            "Options --AllowNet, --ShareDir, and --CleanupAC require --AppContainer.".to_string(),
+        ));
+    }
+
+    if app_container.is_some() {
+        if privileged || restricted || integrity.is_some() || sandbox.is_some() {
+            return Err(CliError::usage(
+                "--AppContainer cannot be combined with --Privileged, --Restricted, --Integrity, or --Sandbox."
+                    .to_string(),
+            ));
+        }
+        if let Some(ts) = &token_source
+            && *ts != TokenSource::Current
+        {
+            return Err(CliError::usage(
+                "--AppContainer only supports the --Current token.".to_string(),
+            ));
+        }
+        kill_on_close = true;
+    } else if privileged && (restricted || sandbox.is_some()) {
         return Err(CliError::usage(
             "Options --Privileged and --Restricted/--Sandbox cannot be used together.".to_string(),
         ));
     }
 
-    // Apply sandbox shorthand defaults without clobbering explicit user choices.
     if sandbox.is_some() {
         restricted = true;
         kill_on_close = true;
@@ -512,18 +593,19 @@ pub fn parse_command_line(cmdline: &str) -> Result<CliAction, CliError> {
 
     let resolved_token = match token_source {
         Some(ts) => ts,
-        None if !privileged
-            && (restricted
-                || sandbox.is_some()
-                || matches!(
-                    integrity,
-                    Some(
-                        IntegrityLevel::Untrusted
-                            | IntegrityLevel::Low
-                            | IntegrityLevel::Medium
-                            | IntegrityLevel::MediumPlus
-                    )
-                )) =>
+        None if app_container.is_some()
+            || (!privileged
+                && (restricted
+                    || sandbox.is_some()
+                    || matches!(
+                        integrity,
+                        Some(
+                            IntegrityLevel::Untrusted
+                                | IntegrityLevel::Low
+                                | IntegrityLevel::Medium
+                                | IntegrityLevel::MediumPlus
+                        )
+                    ))) =>
         {
             TokenSource::Current
         }
@@ -536,7 +618,7 @@ pub fn parse_command_line(cmdline: &str) -> Result<CliAction, CliError> {
         command_tail
     };
 
-    Ok(CliAction::Run(RunOptions {
+    Ok(CliAction::Run(Box::new(RunOptions {
         no_logo,
         verbose,
         work_dir,
@@ -546,12 +628,16 @@ pub fn parse_command_line(cmdline: &str) -> Result<CliAction, CliError> {
         integrity,
         profile,
         sandbox,
+        app_container,
+        allow_net,
+        share_dirs,
+        cleanup_ac,
         env_overrides,
         inherit_env,
         kill_on_close,
         attach_parent,
         command,
-    }))
+    })))
 }
 
 fn set_token_source(slot: &mut Option<TokenSource>, next: TokenSource) -> Result<(), CliError> {
@@ -699,6 +785,10 @@ mod tests {
             integrity: None,
             profile: None,
             sandbox: None,
+            app_container: None,
+            allow_net: false,
+            share_dirs: Vec::new(),
+            cleanup_ac: false,
             env_overrides: Vec::new(),
             inherit_env: false,
             kill_on_close: false,
@@ -733,19 +823,18 @@ mod tests {
             restricted: true,
             integrity: Some(IntegrityLevel::Medium),
             profile: Some(r"D:\Box".to_string()),
-            sandbox: None,
             env_overrides: vec![
                 ("FOO".to_string(), "bar baz".to_string()),
                 ("DROP".to_string(), String::new()),
             ],
-            inherit_env: false,
             kill_on_close: true,
             attach_parent: true,
             command: r#"cmd.exe /c "echo hello & ver""#.to_string(),
+            ..default_opts()
         };
         let serialized = format!("baresudo.exe {}", build_stage1_args(&opts, r"C:\"));
         let parsed = parse_command_line(&serialized).expect("should parse");
-        assert_eq!(parsed, CliAction::Run(opts));
+        assert_eq!(parsed, CliAction::Run(Box::new(opts)));
     }
 
     #[test]
@@ -754,13 +843,13 @@ mod tests {
             .expect("should parse");
         assert_eq!(
             parsed,
-            CliAction::Run(RunOptions {
+            CliAction::Run(Box::new(RunOptions {
                 work_dir: Some(r"C:\Windows".to_string()),
                 token_source: TokenSource::TrustedInstaller,
                 privileged: true,
                 command: "whoami /all".to_string(),
                 ..default_opts()
-            })
+            }))
         );
     }
 
@@ -770,11 +859,11 @@ mod tests {
             .expect("should parse");
         assert_eq!(
             parsed,
-            CliAction::Run(RunOptions {
+            CliAction::Run(Box::new(RunOptions {
                 no_logo: true,
                 command: "--NotAFlag /something".to_string(),
                 ..default_opts()
-            })
+            }))
         );
     }
 
@@ -788,6 +877,15 @@ mod tests {
         assert!(parse_command_line("baresudo.exe --Integrity=Bogus").is_err());
         assert!(parse_command_line("baresudo.exe --Env=NO_EQUALS").is_err());
         assert!(parse_command_line("baresudo.exe --Env==bad").is_err());
+        assert!(parse_command_line("baresudo.exe --AllowNet cmd.exe").is_err());
+        assert!(parse_command_line("baresudo.exe --ShareDir=C:\\Tools cmd.exe").is_err());
+        assert!(parse_command_line("baresudo.exe --CleanupAC cmd.exe").is_err());
+        assert!(parse_command_line(r#"baresudo.exe --AppContainer="bad name" cmd.exe"#).is_err());
+        assert!(parse_command_line("baresudo.exe --AppContainer=bad/name cmd.exe").is_err());
+        assert!(parse_command_line("baresudo.exe --AppContainer=box --System cmd.exe").is_err());
+        assert!(
+            parse_command_line("baresudo.exe --AppContainer=box --Privileged cmd.exe").is_err()
+        );
         assert!(parse_command_line("baresudo.exe --Pid=0").is_err());
         assert!(parse_command_line("baresudo.exe --Pid=abc").is_err());
         assert!(parse_command_line("baresudo.exe --Service:").is_err());
@@ -799,11 +897,11 @@ mod tests {
         let parsed = parse_command_line("baresudo.exe --NoLogo --System").expect("should parse");
         assert_eq!(
             parsed,
-            CliAction::Run(RunOptions {
+            CliAction::Run(Box::new(RunOptions {
                 no_logo: true,
                 token_source: TokenSource::System,
                 ..default_opts()
-            })
+            }))
         );
     }
 
@@ -813,12 +911,12 @@ mod tests {
             .expect("should parse");
         assert_eq!(
             parsed,
-            CliAction::Run(RunOptions {
+            CliAction::Run(Box::new(RunOptions {
                 no_logo: true,
                 token_source: TokenSource::Service("My Svc".to_string()),
                 command: "whoami".to_string(),
                 ..default_opts()
-            })
+            }))
         );
     }
 
@@ -833,6 +931,24 @@ mod tests {
         assert!(opts.restricted);
         assert!(opts.kill_on_close);
         assert_eq!(opts.integrity, Some(IntegrityLevel::Low));
+        assert!(!opts.needs_elevation());
+    }
+
+    #[test]
+    fn app_container_defaults_and_options() {
+        let parsed = parse_command_line(
+            r#"baresudo.exe --AppContainer=bs.test_1 --AllowNet --ShareDir=C:\Tools\ --CleanupAC -- whoami"#,
+        )
+        .expect("should parse");
+        let CliAction::Run(opts) = parsed else {
+            panic!("expected Run");
+        };
+        assert_eq!(opts.token_source, TokenSource::Current);
+        assert_eq!(opts.app_container.as_deref(), Some("bs.test_1"));
+        assert!(opts.allow_net);
+        assert_eq!(opts.share_dirs, vec![r"C:\Tools".to_string()]);
+        assert!(opts.cleanup_ac);
+        assert!(opts.kill_on_close);
         assert!(!opts.needs_elevation());
     }
 
